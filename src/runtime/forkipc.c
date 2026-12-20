@@ -317,6 +317,13 @@ static int fork_child_restore_vcpu(hv_vcpu_t vcpu,
     HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL1, regs->sp_el1));
     HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL0, regs->tpidr_el0));
 
+    /* A new vCPU starts with EL0 counter access off, and nothing copies it from
+     * the parent: without this, every forked process reads CNTVCT_EL0 as 0, so
+     * the vDSO fast path never runs and jitter-entropy RNGs (aws-lc) abort.
+     */
+    HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTKCTL_EL1,
+                                 CNTKCTL_EL1_EL0_TIMER_EN));
+
     /* TPIDR_EL1 is set by the host (never inherited from the parent's register
      * snapshot) because it must point at the child's own shim_globals base in
      * the child's IPA; shim_data_base happens to be the same value in both
