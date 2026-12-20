@@ -62,6 +62,8 @@ APT_PACKAGES = (
     "python3-venv",
     "python-is-python3",
     "ca-certificates",
+    "curl",
+    "jq",
 )
 # Host files belong to the host uid, not the guest user, so git would refuse
 # every repository on the host as having dubious ownership.

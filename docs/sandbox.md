@@ -58,7 +58,7 @@ to HOME. `--no-tools` skips them.
 
 | Tool | Source |
 |------|--------|
-| `git`, `python3`, `python`, `pip3`, `venv` | The image's `apt`, run under `elfuse` against the unsealed rootfs |
+| `git`, `python3`, `python`, `pip3`, `venv`, `curl`, `jq` | The image's `apt`, run under `elfuse` against the unsealed rootfs |
 | `uv`, `uvx` | Linux release matching the host `uv --version`, SHA-256 checked |
 | `gh` | Linux release matching the host `gh --version`, checked against the release checksums |
 | `kubectl` | Linux release matching the host client version, SHA-256 checked |
