@@ -1109,6 +1109,9 @@ run_unit_tests()
     printf "\nPROT_NONE memory discard\n"
     test_check "$runner" "test-prot-none-zero" "PASS" "$bindir/test-prot-none-zero"
 
+    printf "\nConcurrent MAP_NORESERVE first touch\n"
+    test_check "$runner" "test-noreserve-race" "0 failed" "$bindir/test-noreserve-race"
+
     printf "\nmadvise MADV_DONTNEED\n"
     test_rc "$runner" "test-madvise" 0 "$bindir/test-madvise"
 

@@ -451,6 +451,11 @@ $(BUILD_DIR)/test-eventfd-semaphore-contended: \
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
 
+# test-noreserve-race faults on one MAP_NORESERVE block from eight threads.
+$(BUILD_DIR)/test-noreserve-race: tests/test-noreserve-race.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
+
 # test-signal-in-shim aims a stream of signals at threads contending for one
 # mutex, so the kick lands while a vCPU is inside the EL1 shim.
 $(BUILD_DIR)/test-signal-in-shim: tests/test-signal-in-shim.c | $(BUILD_DIR)

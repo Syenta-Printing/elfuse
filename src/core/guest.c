@@ -3935,6 +3935,21 @@ int guest_materialize_lazy(guest_t *g, uint64_t fault_offset)
     uint64_t *l2_entry = find_l2_entry(g, block_start);
     int had_mapping = l2_entry && (*l2_entry & PT_VALID);
 
+    /* Zero the pages this fault makes visible, within the region boundaries to
+     * avoid clobbering adjacent data, and before the tables below publish
+     * them: once a descriptor is valid a sibling vCPU can store through it, and
+     * a fill after that would wipe the store. Pages already mapped are skipped
+     * for the same reason. An earlier fault materialized them (a sibling that
+     * won mmap_lock first, or a negative entry this PE still held), and the
+     * table rebuild still runs for them because its TLBI is what clears the
+     * faulting PE's entry.
+     */
+    for (uint64_t o = materialize_start; o < materialize_end;
+         o += GUEST_PAGE_SIZE) {
+        if (!guest_ptr_avail(g, g->ipa_base + o, NULL, 0))
+            memset((uint8_t *) g->host_base + o, 0, GUEST_PAGE_SIZE);
+    }
+
     /* Convert prot flags to page table perms */
     int perms = 0;
     if (region->prot & LINUX_PROT_READ)
@@ -3976,13 +3991,6 @@ int guest_materialize_lazy(guest_t *g, uint64_t fault_offset)
     }
 
     guest_update_perms(g, materialize_start, materialize_end, perms);
-
-    /* Zero the materialized memory. Only zero within the region boundaries to
-     * avoid clobbering adjacent data.
-     */
-    if (materialize_end > materialize_start)
-        memset((uint8_t *) g->host_base + materialize_start, 0,
-               materialize_end - materialize_start);
 
     /* The page-table helpers above already requested the matching TLBI; no
      * additional flush is needed here.
