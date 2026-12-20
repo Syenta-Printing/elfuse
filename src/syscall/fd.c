@@ -965,21 +965,15 @@ int64_t eventfd_write(int guest_fd,
     bool was_zero = (eventfd_state[slot].counter == 0);
     eventfd_state[slot].counter += val;
 
-    /* Signal readability via pipe if counter transitioned from 0. The pipe is
-     * non-blocking; retry on EINTR and warn on other errors since a missed
-     * wakeup here can deadlock ppoll/epoll waiters.
+    /* Re-arm on every write, not only the one that lifts the counter off zero.
+     * Linux eventfd_write wakes the waiters each time, so an EPOLLET watcher
+     * sees a new edge even on an fd that is already readable. The mio waker
+     * behind tokio depends on that: it never reads its eventfd, so every wake
+     * after the first lands on a nonzero counter, and without the re-arm the
+     * driver thread sleeps out its epoll timeout instead.
      */
-    if (was_zero && eventfd_state[slot].counter > 0) {
-        uint8_t byte = 1;
-        ssize_t wr;
-        do {
-            wr = write(eventfd_state[slot].pipe_wr, &byte, 1);
-        } while (wr < 0 && errno == EINTR);
-        if (wr < 0)
-            log_error(
-                "eventfd_write: pipe write failed: %s (gfd=%d pipe_wr=%d)",
-                strerror(errno), guest_fd, eventfd_state[slot].pipe_wr);
-    }
+    if (eventfd_state[slot].counter > 0)
+        eventfd_rearm_locked(slot, guest_fd);
 
     /* Always log eventfd writes, since this is critical for diagnosing shutdown
      * hangs

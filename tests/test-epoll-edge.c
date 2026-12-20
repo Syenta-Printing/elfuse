@@ -234,6 +234,40 @@ static void test_edge_stream_eventfd(void)
         close(efd);
         close(epfd);
     }
+
+    /* Every eventfd write is an edge, readable or not: Linux wakes the waiters
+     * on each one. mio's waker relies on it, writing to an eventfd it never
+     * reads, so each wake after the first lands on a nonzero counter.
+     */
+    TEST("EPOLLET: eventfd write re-fires without a read");
+    {
+        int efd = eventfd(0, EFD_NONBLOCK);
+        int epfd = epoll_create1(0);
+        struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data.fd = efd};
+        epoll_ctl(epfd, EPOLL_CTL_ADD, efd, &ev);
+
+        uint64_t one = 1, writes = 0;
+        int edges = 0;
+        for (int i = 0; i < 4; i++) {
+            struct epoll_event out;
+            if (write(efd, &one, sizeof(one)) == (ssize_t) sizeof(one))
+                writes++;
+            if (epoll_wait(epfd, &out, 1, 100) != 1)
+                break;
+            if (epoll_wait(epfd, &out, 1, 20) != 0)
+                break;
+            edges++;
+        }
+        EXPECT_TRUE(edges == 4, "write to a readable eventfd raised no edge");
+
+        uint64_t v = 0;
+        ssize_t r = read(efd, &v, sizeof(v));
+        EXPECT_TRUE(r == (ssize_t) sizeof(v) && v == writes,
+                    "eventfd counter mismatch");
+
+        close(efd);
+        close(epfd);
+    }
 }
 
 static void test_edge_oneshot_multi(void)
