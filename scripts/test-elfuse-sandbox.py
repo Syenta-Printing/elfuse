@@ -4,8 +4,10 @@
 import importlib.util
 import json
 import os
+import stat
 import tempfile
 import unittest
+import zipfile
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "elfuse-sandbox.py")
 SPEC = importlib.util.spec_from_file_location("elfuse_sandbox", SCRIPT)
@@ -108,8 +110,51 @@ class TestElfuseSandbox(unittest.TestCase):
             self.assertEqual(MOD.wrap_script([elf, "-v"], home), [elf, "-v"])
             self.assertEqual(MOD.wrap_script(["/bin/ls"], home), ["/bin/ls"])
 
-    def test_rootfs_python_is_a_supported_minor(self):
-        self.assertRegex(MOD.ROOTFS_PYTHON, r"^3\.\d+$")
+    def test_unpack_aws_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = os.path.join(tmp, "awscli.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                for name, mode, data in (
+                    ("aws/install", 0o755, b"#!/bin/sh\n"),
+                    ("aws/dist/aws", 0o755, b"\x7fELF"),
+                    ("aws/dist/aws_completer", 0o755, b"\x7fELF"),
+                    ("aws/dist/lib/x.so", 0o644, b"so"),
+                ):
+                    info = zipfile.ZipInfo(name)
+                    info.external_attr = (stat.S_IFREG | mode) << 16
+                    zf.writestr(info, data)
+            rootfs = os.path.join(tmp, "rootfs")
+            os.makedirs(os.path.join(rootfs, "usr", "local"))
+            MOD.unpack_aws_cli(zip_path, rootfs)
+            dist = os.path.join(rootfs, "usr", "local", "aws-cli")
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(dist, "aws")).st_mode), 0o755)
+            self.assertTrue(os.path.isfile(os.path.join(dist, "lib", "x.so")))
+            self.assertFalse(os.path.exists(os.path.join(dist, "install")))
+            wrapper = os.path.join(rootfs, "usr", "local", "bin", "aws")
+            self.assertFalse(os.path.islink(wrapper))
+            with open(wrapper) as f:
+                self.assertIn("exec /usr/local/aws-cli/aws ", f.read())
+
+            bad = os.path.join(tmp, "bad.zip")
+            with zipfile.ZipFile(bad, "w") as zf:
+                zf.writestr("aws/dist/../../escape", b"x")
+            with self.assertRaises(MOD.Error):
+                MOD.unpack_aws_cli(bad, rootfs)
+
+    def test_apt_install_command(self):
+        argv = MOD.apt_install_command("/e/elfuse", "/r", ("git", "python3"))
+        self.assertEqual(argv[:5], ["/e/elfuse", "--sysroot", "/r", "--user", "0:0"])
+        self.assertIn("DEBIAN_FRONTEND=noninteractive", argv)
+        self.assertIn("--clear-env", argv)
+        self.assertEqual(argv[-4:-1], ["--", "/bin/sh", "-c"])
+        self.assertIn("--no-install-recommends git python3;", argv[-1])
+
+    def test_write_rootfs_gitconfig(self):
+        with tempfile.TemporaryDirectory() as rootfs:
+            os.makedirs(os.path.join(rootfs, "etc"))
+            MOD.write_rootfs_gitconfig(rootfs)
+            with open(os.path.join(rootfs, "etc", "gitconfig")) as f:
+                self.assertIn("directory = *", f.read())
 
     def test_find_command(self):
         seen = {"/usr/local/bin/kiro-cli", "/work/bin/tool"}

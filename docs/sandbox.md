@@ -35,10 +35,6 @@ scripts/elfuse-sandbox.py login kiro-lab
 scripts/elfuse-sandbox.py run kiro-lab kiro-cli --version
 scripts/elfuse-sandbox.py run kiro-lab kiro-cli whoami
 
-# provision installs the tools below by default (--no-tools skips it); this refreshes them
-# Install Linux uv, git, Python, gh, and kubectl in the sandbox HOME, matching host versions
-scripts/elfuse-sandbox.py link-tools kiro-lab
-
 # Share host ~/.aws and ~/.kube (symlinks, read-write; opt-in)
 scripts/elfuse-sandbox.py link-creds kiro-lab [--aws] [--kube]
 
@@ -54,31 +50,39 @@ scripts/elfuse-sandbox.py remove kiro-lab
 given) and emits nothing to stdout before `execv`, so JSON-RPC stdio agents such
 as `kiro-cli acp` work directly as Zed custom agents.
 
-`provision` also installs a Linux CPython 3.12 (python-build-standalone, checksum-verified) into
-the sealed rootfs at `/usr/local`, so `python3`, `python`, and `pip3` exist in every run and need no
-HOME setup. `--no-tools` skips it.
+## Developer Tools
 
-`provision` runs `link-tools` as its last step unless given `--no-tools`; a failure there
-leaves the sandbox provisioned and tells you to rerun `link-tools`.
+`provision` builds these into the rootfs before sealing it, so they are on
+`PATH` in every run of every sandbox built from then on, with nothing written
+to HOME. `--no-tools` skips them.
 
-`link-tools` cannot run the host's macOS `uv`, `git`, or `python` in the guest, so
-it installs Linux aarch64 equivalents under the sandbox `home/.local`:
+| Tool | Source |
+|------|--------|
+| `git`, `python3`, `python`, `pip3`, `venv` | The image's `apt`, run under `elfuse` against the unsealed rootfs |
+| `uv`, `uvx` | Linux release matching the host `uv --version`, SHA-256 checked |
+| `gh` | Linux release matching the host `gh --version`, checked against the release checksums |
+| `kubectl` | Linux release matching the host client version, SHA-256 checked |
+| `aws` | AWS CLI v2 bundle matching the host `aws --version`, under `/usr/local/aws-cli`; HTTPS only, since AWS publishes no checksum |
 
-- `uv` and `uvx`: the release matching the host `uv --version` (latest if the host
-  has none), checked against its published SHA-256.
-- `git`: Ubuntu's package and library dependencies, fetched with `apt` inside the
-  sandbox and unpacked to `home/.local/opt/git` behind a `home/.local/bin/git`
-  wrapper. The wrapper trusts every directory (`safe.directory=*`) because host
-  files are owned by a different uid than the guest user.
-- `gh`: the release matching the host `gh --version`, checked against the release's
-  checksums file.
-- `kubectl`: the release matching the host client version, checked against its
-  published SHA-256.
-- `python`, `python3`: `uv python install` with the host's Python minor version.
+Each falls back to the latest release when the host lacks the tool. The
+host's own binaries are macOS executables and cannot run in the guest. An
+existing sandbox picks the tools up only by being rebuilt with
+`provision --force`, because its rootfs is sealed; HOME is kept.
 
-Pass `--no-git`, `--no-python`, `--no-gh`, or `--no-kubectl` to skip one. `gh` and
-`kubectl` start with no credentials; set `GH_TOKEN` or `KUBECONFIG` with `run --env`. `home/.local/bin` comes first in
-the guest `PATH`. The rootfs stays sealed.
+`/etc/gitconfig` in the rootfs sets `safe.directory = *`. Host files belong to
+the host uid while the guest runs as root, so git would otherwise refuse every
+host repository as having dubious ownership.
+
+`/usr/local/bin/aws` is a shell wrapper rather than the installer's symlink.
+The bundle finds its libraries through `/proc/self/exe`, which elfuse reports
+without resolving symlinks, so a symlinked `aws` looks for `libpython` beside
+the link. The AWS CRT seeds its RNG from CPU timing jitter and aborts if the
+counter does not move; a guest forked by an elfuse without the fork-child
+`CNTKCTL_EL1` fix reads the counter as 0, so `aws` aborts in any shell a guest
+starts.
+
+`home/.local/bin` comes first in the guest `PATH`, for tools installed there
+with `uv tool install` or `pip install --user`.
 
 `link-creds` symlinks the host `~/.aws` and `~/.kube` into the sandbox HOME so
 the guest uses your host credentials. The links are read-write, so the guest can

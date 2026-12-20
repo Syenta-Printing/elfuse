@@ -51,12 +51,21 @@ WATCHER_DETACH_SECONDS = 10
 MAXSYMLINKS = 40
 UV_RELEASES = "https://github.com/astral-sh/uv/releases"
 UV_TARGET = "uv-aarch64-unknown-linux-musl"
-ROOTFS_PYTHON = "3.12"  # Ubuntu 24.04's python3
-PBS_LATEST_API = "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest"
 GH_RELEASES = "https://github.com/cli/cli/releases"
 GH_LATEST_API = "https://api.github.com/repos/cli/cli/releases/latest"
 K8S_RELEASES = "https://dl.k8s.io/release"
-GIT_STRIP = ("perl", "libperl", "liberror-perl", "git-man", "libgdbm")
+AWS_CLI_URL = "https://awscli.amazonaws.com/awscli-exe-linux-aarch64{suffix}.zip"
+APT_PACKAGES = (
+    "git",
+    "python3",
+    "python3-pip",
+    "python3-venv",
+    "python-is-python3",
+    "ca-certificates",
+)
+# Host files belong to the host uid, not the guest user, so git would refuse
+# every repository on the host as having dubious ownership.
+ROOTFS_GITCONFIG = "[safe]\n\tdirectory = *\n"
 ATTACH = ["hdiutil", "attach", "-quiet", "-nobrowse", "-noverify"]
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 XDG_SUBDIRS = (
@@ -70,7 +79,6 @@ USAGE = """\
 usage: elfuse-sandbox.py provision NAME [--image REF] [--kiro] [--kiro-url URL] [--account EMAIL] [--share-host-kiro] [--no-tools] [--force]
        elfuse-sandbox.py link-kiro NAME [--host-home DIR]
        elfuse-sandbox.py link-creds NAME [--aws] [--kube] [--host-home DIR]
-       elfuse-sandbox.py link-tools NAME [--no-git] [--no-python] [--no-gh] [--no-kubectl]
        elfuse-sandbox.py run NAME [--workdir GUEST_DIR] [--env KEY=VALUE]... [--] CMD [ARG...]
        elfuse-sandbox.py login NAME [--account EMAIL] [--license pro|free] [--region REGION] [--use-device-flow]
        elfuse-sandbox.py list
@@ -750,7 +758,7 @@ def cmd_provision(argv):
         if opts["kiro"]:
             install_kiro(rootfs, opts["kiro_url"], tmp)
         if opts["tools"]:
-            install_python(rootfs, ROOTFS_PYTHON, tmp)
+            install_rootfs_tools(rootfs, tmp)
 
         print(f"Sealing sandbox {name} -> {dmg_path}", file=sys.stderr)
         detach(mnt)
@@ -786,11 +794,6 @@ def cmd_provision(argv):
         f.write("\n")
     os.replace(tmp_meta, meta_path)
     print(f"Provisioned sandbox {name!r} at {sandbox_dir}", file=sys.stderr)
-    if opts["tools"]:
-        try:
-            install_tools(name, store, ("--no-python",))
-        except Error as e:
-            raise Error(f"{e}; sandbox is provisioned, rerun link-tools {name} after fixing") from None
 
 
 def cmd_link_kiro(argv):
@@ -829,39 +832,6 @@ def cmd_link_kiro(argv):
         f"copied: {', '.join(result['copied']) or 'none'})",
         file=sys.stderr,
     )
-
-
-GIT_WRAPPER = """\
-#!/bin/sh
-# Linux git unpacked by elfuse-sandbox.py link-tools.
-P="$HOME/.local/opt/git"
-export LD_LIBRARY_PATH="$P/usr/lib/aarch64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export GIT_EXEC_PATH="$P/usr/lib/git-core"
-export GIT_TEMPLATE_DIR="$P/usr/share/git-core/templates"
-# Host files belong to the host uid, not the guest user.
-export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
-exec "$P/usr/bin/git" "$@"
-"""
-
-# Runs in the guest: downloads git and its libraries with apt, unpacks them
-# into $HOME/.local/opt/git, and skips the perl-based extras.
-GIT_INSTALL_SH = """\
-set -eu
-P="$HOME/.local/opt/git"
-W=$(mktemp -d)
-apt-get update -qq
-apt-get install -y -qq --download-only --no-install-recommends \\
-    -o Dir::Cache::archives="$W" git
-rm -rf "$P"
-mkdir -p "$P"
-for d in "$W"/*.deb; do
-    case "${d##*/}" in
-    %s) continue ;;
-    esac
-    dpkg -x "$d" "$P"
-done
-rm -rf "$W"
-"""
 
 
 def host_uv_version():
@@ -965,90 +935,109 @@ def install_linux_kubectl(bin_dir, version, work_dir):
     os.replace(os.path.join(bin_dir, "kubectl.tmp"), os.path.join(bin_dir, "kubectl"))
 
 
-def install_python(rootfs, minor, work_dir):
-    """Install a Linux python-build-standalone CPython into rootfs/usr/local."""
-    print(f"Downloading Linux Python {minor}", file=sys.stderr)
-    with urllib.request.urlopen(PBS_LATEST_API) as r:
-        assets = {a["name"]: a["browser_download_url"] for a in json.load(r)["assets"]}
-    pattern = re.compile(
-        rf"^cpython-({re.escape(minor)}\.\d+)\+\d+-aarch64-unknown-linux-gnu-install_only\.tar\.gz$"
-    )
-    found = [(tuple(map(int, m.group(1).split("."))), n) for n in assets if (m := pattern.match(n))]
-    if not found:
-        raise Error(f"no python-build-standalone build for Python {minor}")
-    asset = max(found)[1]
-    archive = os.path.join(work_dir, asset)
-    fetch_verified(assets[asset], archive, sums_url=assets["SHA256SUMS"], sums_name=asset)
-    dest = resolve_in_root(rootfs, "/usr/local")
-    extract_kw = {"filter": "tar"} if hasattr(tarfile, "tar_filter") else {}
-    with tarfile.open(archive) as tf:
-        for member in tf.getmembers():
-            rel = member.name.split("/", 1)
-            if rel[0] != "python" or len(rel) < 2 or not rel[1]:
+def host_aws_version():
+    """Return the host AWS CLI v2 version, or None if it is not installed."""
+    return host_version(r"aws-cli/(2\.\d+\.\d+)", "aws", "--version")
+
+
+def unpack_aws_cli(zip_path, rootfs):
+    """Install the AWS CLI v2 bundle from zip_path into rootfs /usr/local.
+
+    Lays it out as the bundled installer does: the self-contained dist tree
+    under /usr/local/aws-cli and relative links in /usr/local/bin.
+    """
+    dest = resolve_in_root(rootfs, "/usr/local/aws-cli")
+    bin_dir = resolve_in_root(rootfs, "/usr/local/bin")
+    if os.path.lexists(dest):
+        shutil.rmtree(dest)
+    os.makedirs(bin_dir, exist_ok=True)
+    prefix = "aws/dist/"
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            if not info.filename.startswith(prefix) or info.filename == prefix:
                 continue
-            member.name = rel[1]
-            tf.extract(member, dest, **extract_kw)
-    link = os.path.join(dest, "bin", "python")
-    if not os.path.lexists(link):
-        os.symlink("python3", link)
+            rel = os.path.normpath(info.filename[len(prefix):])
+            if rel.startswith("..") or os.path.isabs(rel):
+                raise Error(f"unsafe path {info.filename!r} in AWS CLI archive")
+            target = os.path.join(dest, rel)
+            mode = info.external_attr >> 16
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if stat.S_ISLNK(mode):
+                os.symlink(zf.read(info).decode(), target)
+                continue
+            with zf.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+            os.chmod(target, stat.S_IMODE(mode) or 0o644)
+    if not os.path.isfile(os.path.join(dest, "aws")):
+        raise Error("AWS CLI archive has no aws/dist/aws")
+    # Wrappers rather than the installer's symlinks: the bundle locates its
+    # libraries from /proc/self/exe, which elfuse reports unresolved, so a
+    # symlinked aws looks for libpython next to the link.
+    for name in ("aws", "aws_completer"):
+        link = os.path.join(bin_dir, name)
+        if os.path.lexists(link):
+            os.unlink(link)
+        with open(link, "w") as f:
+            f.write(f'#!/bin/sh\nexec /usr/local/aws-cli/{name} "$@"\n')
+        os.chmod(link, 0o755)
 
 
-def run_in_sandbox(name, *cmd):
-    """Run cmd inside sandbox name and raise Error if it fails."""
-    script = os.path.realpath(__file__)
-    if subprocess.run([sys.executable, script, "run", name, "--", *cmd]).returncode:
-        raise Error(f"link-tools: {' '.join(cmd[:3])} failed in sandbox {name!r}")
+def install_aws_cli(rootfs, version, work_dir):
+    """Download the Linux AWS CLI v2 matching version (or the latest)."""
+    print(f"Downloading Linux AWS CLI {version or 'latest'}", file=sys.stderr)
+    zip_path = os.path.join(work_dir, "awscli.zip")
+    # AWS publishes a PGP signature for this bundle but no checksum; HTTPS is
+    # the integrity check.
+    urllib.request.urlretrieve(AWS_CLI_URL.format(suffix=f"-{version}" if version else ""), zip_path)
+    unpack_aws_cli(zip_path, rootfs)
 
 
-def install_tools(name, store, flags=()):
-    """Install Linux uv, git, Python, gh, and kubectl into the sandbox HOME."""
-    sandbox_dir = os.path.join(store, name)
-    if not os.path.isfile(os.path.join(sandbox_dir, "sandbox.json")):
-        raise Error(f"sandbox {name!r} not found; run provision first")
-    home_dir = os.path.join(sandbox_dir, "home")
-    ensure_home_dirs(home_dir)
-    bin_dir = os.path.join(home_dir, ".local", "bin")
-
-    with tempfile.TemporaryDirectory(prefix=".link-tools-", dir=store) as work:
-        install_linux_uv(bin_dir, host_uv_version(), work)
-        if "--no-gh" not in flags:
-            gh = host_version(r"gh version (\d+\.\d+\.\d+)", "gh", "--version")
-            install_linux_gh(bin_dir, gh, work)
-        if "--no-kubectl" not in flags:
-            kube = host_version(r'"gitVersion": "(v\d+\.\d+\.\d+)"', "kubectl", "version", "--client", "-o", "json")
-            install_linux_kubectl(bin_dir, kube, work)
-
-    if "--no-git" not in flags:
-        print("Installing Linux git (apt, unpacked into HOME)", file=sys.stderr)
-        strip = "|".join(f"{p}*" for p in GIT_STRIP)
-        run_in_sandbox(name, "sh", "-c", GIT_INSTALL_SH % strip)
-        wrapper = os.path.join(bin_dir, "git")
-        with open(wrapper, "w") as f:
-            f.write(GIT_WRAPPER)
-        os.chmod(wrapper, 0o755)
-
-    if "--no-python" not in flags:
-        version = f"{sys.version_info.major}.{sys.version_info.minor}"
-        print(f"Installing Linux Python {version} with uv", file=sys.stderr)
-        run_in_sandbox(name, "uv", "python", "install", version)
-        link = (
-            f'p=$(uv python find {version}) && ln -sf "$p" "$HOME/.local/bin/python3" '
-            '&& ln -sf python3 "$HOME/.local/bin/python"'
-        )
-        run_in_sandbox(name, "sh", "-c", link)
-    print(f"Linked host tool versions into {name!r}", file=sys.stderr)
+def apt_install_command(elfuse, rootfs, packages):
+    """Return the elfuse argv that installs packages into rootfs with apt."""
+    script = (
+        "set -e; apt-get update -qq; "
+        "apt-get install -y -qq --no-install-recommends " + " ".join(packages) + "; "
+        "apt-get clean; rm -rf /var/lib/apt/lists/*"
+    )
+    command = [elfuse, "--sysroot", rootfs, "--user", "0:0", "--workdir", "/", "--clear-env"]
+    for key, value in (
+        ("PATH", DEFAULT_PATH),
+        ("HOME", "/root"),
+        ("LANG", "C.UTF-8"),
+        ("DEBIAN_FRONTEND", "noninteractive"),
+    ):
+        command += ["--env", f"{key}={value}"]
+    return command + ["--", "/bin/sh", "-c", script]
 
 
-def cmd_link_tools(argv):
-    """Install Linux uv, git, Python, gh, and kubectl into an existing sandbox."""
-    if not argv:
-        raise Error("link-tools: missing sandbox name")
-    name = validate_name(argv[0])
-    flags = set(argv[1:])
-    known = {"--no-git", "--no-python", "--no-gh", "--no-kubectl"}
-    if flags - known:
-        raise Error(f"link-tools: unknown option {sorted(flags - known)[0]}")
-    install_tools(name, open_store(), flags)
+def write_rootfs_gitconfig(rootfs):
+    """Write the system gitconfig that trusts host-owned repositories."""
+    path = resolve_in_root(rootfs, "/etc/gitconfig")
+    with open(path, "w") as f:
+        f.write(ROOTFS_GITCONFIG)
+    os.chmod(path, 0o644)
+
+
+def install_rootfs_tools(rootfs, work_dir):
+    """Install the developer tools into an unsealed rootfs.
+
+    git and Python come from the image's apt, run under elfuse against the
+    rootfs; uv, gh, kubectl, and the AWS CLI are Linux release binaries
+    matching the host's versions where the host has them.
+    """
+    print(f"Installing {', '.join(APT_PACKAGES)} with apt", file=sys.stderr)
+    if subprocess.run(apt_install_command(find_elfuse(), rootfs, APT_PACKAGES)).returncode:
+        raise Error("apt-get install failed in the rootfs")
+    write_rootfs_gitconfig(rootfs)
+    bin_dir = resolve_in_root(rootfs, "/usr/local/bin")
+    install_linux_uv(bin_dir, host_uv_version(), work_dir)
+    install_linux_gh(bin_dir, host_version(r"gh version (\d+\.\d+\.\d+)", "gh", "--version"), work_dir)
+    kube = host_version(r'"gitVersion": "(v\d+\.\d+\.\d+)"', "kubectl", "version", "--client", "-o", "json")
+    install_linux_kubectl(bin_dir, kube, work_dir)
+    install_aws_cli(rootfs, host_aws_version(), work_dir)
 
 
 CRED_DIRS = {"--aws": ".aws", "--kube": ".kube"}
@@ -1256,8 +1245,6 @@ def main(argv):
             cmd_provision(argv[1:])
         elif command == "link-kiro":
             cmd_link_kiro(argv[1:])
-        elif command == "link-tools":
-            cmd_link_tools(argv[1:])
         elif command == "link-creds":
             cmd_link_creds(argv[1:])
         elif command == "run":
