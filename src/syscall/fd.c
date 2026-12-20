@@ -589,6 +589,27 @@ static void eventfd_release_ref_locked(int slot)
     }
 }
 
+/* Leave exactly one freshly written byte in the readiness pipe. The write is
+ * what a kqueue EV_CLEAR watcher sees as a new edge, and the drain before it
+ * keeps a counter nobody reads from filling the pipe. Caller holds sfd_lock.
+ */
+static void eventfd_rearm_locked(int slot, int guest_fd)
+{
+    uint8_t byte;
+    struct iovec iov = {.iov_base = &byte, .iov_len = 1};
+    while (readv(eventfd_state[slot].pipe_rd, &iov, 1) > 0)
+        ;
+
+    byte = 1;
+    ssize_t wr;
+    do {
+        wr = write(eventfd_state[slot].pipe_wr, &byte, 1);
+    } while (wr < 0 && errno == EINTR);
+    if (wr < 0)
+        log_error("eventfd: re-arm failed: %s (gfd=%d pipe_wr=%d)",
+                  strerror(errno), guest_fd, eventfd_state[slot].pipe_wr);
+}
+
 int64_t sys_eventfd2(unsigned int initval, int flags)
 {
     if (flags & ~(LINUX_EFD_CLOEXEC | LINUX_EFD_NONBLOCK | LINUX_EFD_SEMAPHORE))
@@ -894,19 +915,9 @@ int64_t eventfd_read(int guest_fd, guest_t *g, uint64_t buf_gva, uint64_t count)
             ;
     } else if (eventfd_state[slot].semaphore) {
         /* Semaphore mode only: the plain path cannot reach here, so nothing
-         * pays for this but the case that needs it. Drain first so the re-arm
-         * cannot pile bytes up on a pipe that already had one.
+         * pays for this but the case that needs it.
          */
-        while (readv(eventfd_state[slot].pipe_rd, &iov, 1) > 0)
-            ;
-        uint8_t byte = 1;
-        ssize_t wr;
-        do {
-            wr = write(eventfd_state[slot].pipe_wr, &byte, 1);
-        } while (wr < 0 && errno == EINTR);
-        if (wr < 0)
-            log_error("eventfd_read: re-arm failed: %s (gfd=%d pipe_wr=%d)",
-                      strerror(errno), guest_fd, eventfd_state[slot].pipe_wr);
+        eventfd_rearm_locked(slot, guest_fd);
     }
     pthread_mutex_unlock(&sfd_lock);
 
@@ -954,21 +965,15 @@ int64_t eventfd_write(int guest_fd,
     bool was_zero = (eventfd_state[slot].counter == 0);
     eventfd_state[slot].counter += val;
 
-    /* Signal readability via pipe if counter transitioned from 0. The pipe is
-     * non-blocking; retry on EINTR and warn on other errors since a missed
-     * wakeup here can deadlock ppoll/epoll waiters.
+    /* Re-arm on every write, not only the one that lifts the counter off zero.
+     * Linux eventfd_write wakes the waiters each time, so an EPOLLET watcher
+     * sees a new edge even on an fd that is already readable. The mio waker
+     * behind tokio depends on that: it never reads its eventfd, so every wake
+     * after the first lands on a nonzero counter, and without the re-arm the
+     * driver thread sleeps out its epoll timeout instead.
      */
-    if (was_zero && eventfd_state[slot].counter > 0) {
-        uint8_t byte = 1;
-        ssize_t wr;
-        do {
-            wr = write(eventfd_state[slot].pipe_wr, &byte, 1);
-        } while (wr < 0 && errno == EINTR);
-        if (wr < 0)
-            log_error(
-                "eventfd_write: pipe write failed: %s (gfd=%d pipe_wr=%d)",
-                strerror(errno), guest_fd, eventfd_state[slot].pipe_wr);
-    }
+    if (eventfd_state[slot].counter > 0)
+        eventfd_rearm_locked(slot, guest_fd);
 
     /* Always log eventfd writes, since this is critical for diagnosing shutdown
      * hangs

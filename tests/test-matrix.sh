@@ -1009,6 +1009,7 @@ run_unit_tests()
         "$bindir/test-mprotect-merge"
     test_check "$runner" "test-futex-requeue-race" "0 failed" \
         "$bindir/test-futex-requeue-race"
+    test_check "$runner" "test-futex-clock" "0 failed" "$bindir/test-futex-clock"
     test_check "$runner" "test-simd-clone" "0 failed" "$bindir/test-simd-clone"
     test_check "$runner" "test-stress" "0 failed" "$bindir/test-stress"
     test_rc "$runner" "test-thread-churn" 0 "$bindir/test-thread-churn"
@@ -1108,6 +1109,9 @@ run_unit_tests()
 
     printf "\nPROT_NONE memory discard\n"
     test_check "$runner" "test-prot-none-zero" "PASS" "$bindir/test-prot-none-zero"
+
+    printf "\nConcurrent MAP_NORESERVE first touch\n"
+    test_check "$runner" "test-noreserve-race" "0 failed" "$bindir/test-noreserve-race"
 
     printf "\nmadvise MADV_DONTNEED\n"
     test_rc "$runner" "test-madvise" 0 "$bindir/test-madvise"

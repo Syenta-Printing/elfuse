@@ -73,6 +73,9 @@ static _Atomic int futex_interrupt_requested = 0;
  */
 #define FUTEX_CMD_MASK 0x7F
 
+/* In op, selects CLOCK_REALTIME for a FUTEX_WAIT_BITSET deadline. */
+#define FUTEX_CLOCK_REALTIME_FLAG 0x100
+
 /* core/shim.S futex_wait_fast decodes the same three values as immediates,
  * because assembly cannot see these defines. That leaves the shim serving a
  * shape the host would decode differently if one ever changes, with nothing to
@@ -658,15 +661,46 @@ static int linux_timespec_is_valid(const linux_timespec_t *lts)
                                  FUTEX_TIMESPEC_SEC_MAX);
 }
 
-/* Convert a Linux guest timespec to an absolute struct timespec deadline. For
- * FUTEX_WAIT (relative timeout), adds the duration to the current time. For
- * FUTEX_WAIT_BITSET (absolute timeout), uses the value directly.
+/* How a guest timeout is read: FUTEX_WAIT counts it from the call, and
+ * FUTEX_WAIT_BITSET reads it as an instant on CLOCK_MONOTONIC unless the op
+ * carries FUTEX_CLOCK_REALTIME (futex(2)).
+ */
+enum {
+    FUTEX_DEADLINE_RELATIVE = 0,
+    FUTEX_DEADLINE_REALTIME = 1,
+    FUTEX_DEADLINE_MONOTONIC = 2,
+};
+
+/* Translate an absolute CLOCK_MONOTONIC guest deadline to the CLOCK_REALTIME
+ * instant the waits below poll against. macOS has no CLOCK_MONOTONIC condvar
+ * attribute, so this conversion is unavoidable; minor wall-clock skew is
+ * accepted. lts has passed linux_timespec_is_valid, so tv_sec is bounded by
+ * FUTEX_TIMESPEC_SEC_MAX and the arithmetic stays inside int64_t / time_t.
+ */
+static void futex_monotonic_to_realtime(const linux_timespec_t *lts,
+                                        struct timespec *out)
+{
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    struct timespec mono;
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    int64_t delta_sec = lts->tv_sec - mono.tv_sec;
+    long delta_nsec = (long) lts->tv_nsec - mono.tv_nsec;
+    out->tv_sec = now.tv_sec + delta_sec;
+    out->tv_nsec = (long) now.tv_usec * 1000 + delta_nsec;
+    timespec_normalize(out);
+}
+
+/* Convert a Linux guest timespec to an absolute CLOCK_REALTIME struct timespec
+ * deadline. For FUTEX_DEADLINE_RELATIVE, adds the duration to the current time.
+ * For FUTEX_DEADLINE_REALTIME, uses the value directly. For
+ * FUTEX_DEADLINE_MONOTONIC, translates it from CLOCK_MONOTONIC.
  * Returns 0 on success, -1 if the guest pointer is invalid, -2 if the guest
  * timespec is malformed.
  */
 static int futex_make_deadline(guest_t *g,
                                uint64_t timeout_gva,
-                               int is_absolute,
+                               int kind,
                                struct timespec *out)
 {
     linux_timespec_t lts;
@@ -675,7 +709,9 @@ static int futex_make_deadline(guest_t *g,
     if (!linux_timespec_is_valid(&lts))
         return -2;
 
-    if (is_absolute) {
+    if (kind == FUTEX_DEADLINE_MONOTONIC) {
+        futex_monotonic_to_realtime(&lts, out);
+    } else if (kind == FUTEX_DEADLINE_REALTIME) {
         out->tv_sec = (time_t) lts.tv_sec;
         out->tv_nsec = (long) lts.tv_nsec;
     } else {
@@ -811,7 +847,7 @@ static int64_t futex_wait_inner(unsigned *pub_bucket_out,
                                 uint32_t expected,
                                 uint64_t timeout_gva,
                                 uint32_t bitset,
-                                int is_absolute)
+                                int deadline_kind)
 {
     if (bitset == 0)
         return -LINUX_EINVAL;
@@ -825,7 +861,8 @@ static int64_t futex_wait_inner(unsigned *pub_bucket_out,
     bool has_timeout = (timeout_gva != 0);
     struct timespec deadline;
     if (has_timeout) {
-        int rc = futex_make_deadline(g, timeout_gva, is_absolute, &deadline);
+        int rc =
+            futex_make_deadline(g, timeout_gva, deadline_kind, &deadline);
         if (rc == -1)
             return -LINUX_EFAULT;
         if (rc == -2)
@@ -1007,7 +1044,8 @@ static int64_t futex_wait_inner(unsigned *pub_bucket_out,
      * FUTEX_WAIT_BITSET is absolute and re-derives the same instant, so it
      * stays restartable. See syscall_restart_forbid.
      */
-    if (ret == -LINUX_EINTR && has_timeout && !is_absolute)
+    if (ret == -LINUX_EINTR && has_timeout &&
+        deadline_kind == FUTEX_DEADLINE_RELATIVE)
         syscall_restart_forbid();
     return ret;
 }
@@ -1033,14 +1071,14 @@ static int64_t futex_wait(guest_t *g,
                           uint32_t expected,
                           uint64_t timeout_gva,
                           uint32_t bitset,
-                          int is_absolute)
+                          int deadline_kind)
 {
     unsigned idx = futex_hash(uaddr);
     unsigned pub = idx;
 
     shim_globals_futex_waiters_add(g, idx, +1);
     int64_t rc = futex_wait_inner(&pub, g, uaddr, expected, timeout_gva, bitset,
-                                  is_absolute);
+                                  deadline_kind);
     shim_globals_futex_waiters_add(g, pub, -1);
     return rc;
 }
@@ -1532,8 +1570,8 @@ static int64_t futex_lock_pi_inner(guest_t *g,
     bool has_timeout = (timeout_gva != 0);
     struct timespec deadline;
     if (has_timeout) {
-        int rc =
-            futex_make_deadline(g, timeout_gva, /*is_absolute=*/1, &deadline);
+        int rc = futex_make_deadline(g, timeout_gva, FUTEX_DEADLINE_REALTIME,
+                                     &deadline);
         if (rc == -1)
             return -LINUX_EFAULT;
         if (rc == -2)
@@ -1859,7 +1897,7 @@ int64_t sys_futex(guest_t *g,
          * signal it could not claim. waiter.woken is what tells them apart.
          */
         return futex_wait(g, uaddr, val, timeout_gva, FUTEX_BITSET_MATCH_ANY,
-                          /*is_absolute=*/0);
+                          FUTEX_DEADLINE_RELATIVE);
 
     case FUTEX_WAKE:
         return futex_wake(g, uaddr, val, FUTEX_BITSET_MATCH_ANY);
@@ -1880,7 +1918,10 @@ int64_t sys_futex(guest_t *g,
                              val3);
 
     case FUTEX_WAIT_BITSET:
-        return futex_wait(g, uaddr, val, timeout_gva, val3, /*is_absolute=*/1);
+        return futex_wait(g, uaddr, val, timeout_gva, val3,
+                          (op & FUTEX_CLOCK_REALTIME_FLAG)
+                              ? FUTEX_DEADLINE_REALTIME
+                              : FUTEX_DEADLINE_MONOTONIC);
 
     case FUTEX_WAKE_BITSET:
         return futex_wake(g, uaddr, val, val3);
@@ -2025,22 +2066,7 @@ int64_t sys_futex_waitv(guest_t *g,
             return -LINUX_EINVAL;
 
         if (clockid == LINUX_CLOCK_MONOTONIC) {
-            /* Translate the monotonic absolute deadline to a CLOCK_REALTIME
-             * absolute deadline so pthread_cond_timedwait (which uses
-             * CLOCK_REALTIME) waits the right amount. macOS has no
-             * CLOCK_MONOTONIC condattr, so this conversion is unavoidable;
-             * minor wall-clock skew is accepted. lts.tv_sec is bounded by
-             * FUTEX_TIMESPEC_SEC_MAX (linux_timespec_is_valid), so the
-             * subtraction and addition stay inside int64_t / time_t range.
-             */
-            struct timeval now;
-            gettimeofday(&now, NULL);
-            struct timespec mono;
-            clock_gettime(CLOCK_MONOTONIC, &mono);
-            int64_t delta_sec = lts.tv_sec - mono.tv_sec;
-            long delta_nsec = (long) lts.tv_nsec - mono.tv_nsec;
-            deadline.tv_sec = now.tv_sec + delta_sec;
-            deadline.tv_nsec = (long) now.tv_usec * 1000 + delta_nsec;
+            futex_monotonic_to_realtime(&lts, &deadline);
         } else {
             deadline.tv_sec = (time_t) lts.tv_sec;
             deadline.tv_nsec = (long) lts.tv_nsec;
