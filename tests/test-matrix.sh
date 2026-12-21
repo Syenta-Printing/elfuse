@@ -1044,6 +1044,8 @@ run_unit_tests()
         "$bindir/test-socket-waitall"
     test_check "$runner" "test-synthetic-wait-signal" "0 failed" \
         "$bindir/test-synthetic-wait-signal"
+    test_check "$runner" "test-sa-restart" "0 failed" \
+        "$bindir/test-sa-restart"
     test_check "$runner" "test-sigpipe" "0 failed" "$bindir/test-sigpipe"
     test_held_stdin "$runner" "splice SPLICE_F_NONBLOCK on held stdin" \
         "stdin splice: EAGAIN" "" "$bindir/test-io-opt" stdin
