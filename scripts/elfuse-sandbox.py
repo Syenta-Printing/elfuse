@@ -51,6 +51,10 @@ WATCHER_DETACH_SECONDS = 10
 MAXSYMLINKS = 40
 UV_RELEASES = "https://github.com/astral-sh/uv/releases"
 UV_TARGET = "uv-aarch64-unknown-linux-musl"
+# Pinned rather than matched to the host: projects pin uv and its uv_build
+# backend (Data-Pipeline's ADR-0002 says 0.13.2), and a host uv from Homebrew
+# lags the release.
+UV_VERSION = "0.13.2"
 GH_RELEASES = "https://github.com/cli/cli/releases"
 GH_LATEST_API = "https://api.github.com/repos/cli/cli/releases/latest"
 K8S_RELEASES = "https://dl.k8s.io/release"
@@ -851,16 +855,6 @@ def cmd_link_kiro(argv):
     )
 
 
-def host_uv_version():
-    """Return the host uv version, or None if uv is not installed."""
-    try:
-        out = output("uv", "--version").decode()
-    except Error:
-        return None
-    m = re.match(r"uv (\d+\.\d+\.\d+)", out)
-    return m.group(1) if m else None
-
-
 def install_linux_uv(bin_dir, version, work_dir):
     """Download the Linux uv matching version (or the latest) into bin_dir."""
     base = f"{UV_RELEASES}/download/{version}" if version else f"{UV_RELEASES}/latest/download"
@@ -1063,7 +1057,8 @@ def install_rootfs_tools(rootfs, work_dir):
 
     git, Python, and a build toolchain come from the image's apt, run under
     elfuse against the rootfs; uv, gh, kubectl, and the AWS CLI are Linux
-    release binaries matching the host's versions where the host has them.
+    release binaries, uv at UV_VERSION and the rest matching the host's
+    versions where the host has them.
     The rootfs's uv then installs UV_PYTHONS.
     """
     elfuse = find_elfuse()
@@ -1072,7 +1067,7 @@ def install_rootfs_tools(rootfs, work_dir):
         raise Error("apt-get install failed in the rootfs")
     write_rootfs_gitconfig(rootfs)
     bin_dir = resolve_in_root(rootfs, "/usr/local/bin")
-    install_linux_uv(bin_dir, host_uv_version(), work_dir)
+    install_linux_uv(bin_dir, UV_VERSION, work_dir)
     print(f"Installing Python {', '.join(UV_PYTHONS)} with uv", file=sys.stderr)
     if subprocess.run(uv_python_command(elfuse, rootfs, UV_PYTHONS)).returncode:
         raise Error("uv python install failed in the rootfs")
