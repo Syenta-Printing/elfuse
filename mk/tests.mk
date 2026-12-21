@@ -19,6 +19,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-full test-multi-vcpu test-rwx test-sysroot-rename \
         test-case-collision test-case-collision-fallback test-getdents64-overlong \
         test-sysroot-tmp-remove test-sysroot-host-fallback test-sysroot-host-links \
+        test-sysroot-mkdir-chain \
         test-sysroot-case-exact \
         test-sysroot-create-paths test-fork-ipc-protocol-host \
         test-vcpu-run-hooks-host test-identity-override-host \
@@ -371,6 +372,7 @@ check: $(ELFUSE_BIN) $(TEST_DEPS) check-syscall-coverage check-eintr-contract ch
 	$(call run-lane,test-getdents64-overlong,getdents64 overlong-UTF-8 dirent skip)
 	$(call run-lane,test-sysroot-host-fallback,sysroot host-fallback validation)
 	$(call run-lane,test-sysroot-host-links,absolute targets of host links)
+	$(call run-lane,test-sysroot-mkdir-chain,root-down creates of host-held names)
 	$(call run-lane,test-sysroot-tmp-remove,sysroot /tmp remove/rename consistency)
 	$(call run-lane,test-sysroot-case-exact,sysroot byte-exact lookup validation)
 	$(call run-lane,test-sysroot-symlink-escape,sysroot relative-dirfd symlink escape validation)
@@ -614,6 +616,41 @@ test-sysroot-host-fallback: $(ELFUSE_BIN) $(BUILD_DIR)/test-sysroot-host-fallbac
 	$(ELFUSE_BIN) --sysroot "$$sysroot" \
 	    $(BUILD_DIR)/test-sysroot-host-fallback \
 	    "$$hostdir" "$$mirror/final.txt" "$$mirror/both.txt"
+
+## A root-down mkdir of a host path, as CMake makes its build directory, on a
+## case-insensitive scratch sysroot and on a case-sensitive APFS image. The
+## leaf has to land on the host, with nothing of the host path left inside the
+## sysroot.
+test-sysroot-mkdir-chain: $(ELFUSE_BIN) $(BUILD_DIR)/test-sysroot-mkdir-chain
+	@$(SYSROOT_SCRATCH); \
+	dmg="$$tmpdir/cs.dmg"; mnt=""; \
+	trap '[ -n "$$mnt" ] && hdiutil detach "$$mnt" -force -quiet >/dev/null 2>&1; rm -rf "$$tmpdir"' EXIT; \
+	check() { \
+		sysroot="$$1"; hostdir="$$2"; \
+		mkdir -p "$$hostdir"; \
+		$(ELFUSE_BIN) --sysroot "$$sysroot" \
+		    $(BUILD_DIR)/test-sysroot-mkdir-chain "$$hostdir"; \
+		for f in made/by/cmake/f made/by/cmake/moved.txt; do \
+			if [ ! -e "$$hostdir/$$f" ]; then \
+				printf "$(RED)FAIL$(RESET) $$f did not land on the host\n"; \
+				exit 1; \
+			fi; \
+		done; \
+		if [ -e "$$sysroot$$hostdir" ]; then \
+			printf "$(RED)FAIL$(RESET) the host path was rebuilt in the sysroot\n"; \
+			exit 1; \
+		fi; \
+	}; \
+	mkdir -p "$$tmpdir/sysroot"; \
+	check "$$tmpdir/sysroot" "$$tmpdir/host"; \
+	if hdiutil create -size 32m -fs "Case-sensitive APFS" -volname elfusemkcs \
+	        -quiet "$$dmg" >/dev/null 2>&1 && \
+	    mnt=$$(hdiutil attach "$$dmg" -nobrowse | awk '/\/Volumes\//{print $$NF}') && \
+	    [ -n "$$mnt" ]; then \
+		check "$$mnt" "$$tmpdir/host-cs"; \
+	else \
+		printf "$(YELLOW)SKIP$(RESET) case-sensitive half (hdiutil failed)\n"; \
+	fi
 
 ## Links in a host directory outside the sysroot whose absolute targets exist
 ## only in the sysroot, as a venv's bin/python does. host-abs points at a host

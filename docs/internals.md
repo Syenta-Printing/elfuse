@@ -1998,7 +1998,11 @@ name:
 1. Does the sysroot claim this path? A path it holds resolves there; one it
    does not falls back to the host filesystem, except for the guest system
    directories and the temp roots, which resolve in the sysroot whether or not
-   it holds them.
+   it holds them. A create follows the same answer: a name the host has and the
+   sysroot lacks is created against the host, so `mkdir("/Users")` is `EEXIST`
+   even though the sysroot holds `/`, and a root-down `mkdir` of each prefix,
+   as CMake makes its build directory, cannot rebuild a host path inside the
+   sysroot.
 2. What host spelling does it get? That is the sysroot prefix plus the guest
    path, adjusted so the host kernel's own resolution lands where Linux's
    would.
