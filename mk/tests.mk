@@ -18,7 +18,8 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-matrix test-matrix-elfuse-aarch64 test-matrix-qemu-aarch64 \
         test-full test-multi-vcpu test-rwx test-sysroot-rename \
         test-case-collision test-case-collision-fallback test-getdents64-overlong \
-        test-sysroot-tmp-remove test-sysroot-host-fallback test-sysroot-case-exact \
+        test-sysroot-tmp-remove test-sysroot-host-fallback test-sysroot-host-links \
+        test-sysroot-case-exact \
         test-sysroot-create-paths test-fork-ipc-protocol-host \
         test-vcpu-run-hooks-host test-identity-override-host \
         test-dynamic-array-host test-string-builder-host test-gdbstub-host \
@@ -369,6 +370,7 @@ check: $(ELFUSE_BIN) $(TEST_DEPS) check-syscall-coverage check-eintr-contract ch
 	$(call run-lane,test-sysroot-fd-magiclink,fd magic link resolution)
 	$(call run-lane,test-getdents64-overlong,getdents64 overlong-UTF-8 dirent skip)
 	$(call run-lane,test-sysroot-host-fallback,sysroot host-fallback validation)
+	$(call run-lane,test-sysroot-host-links,absolute targets of host links)
 	$(call run-lane,test-sysroot-tmp-remove,sysroot /tmp remove/rename consistency)
 	$(call run-lane,test-sysroot-case-exact,sysroot byte-exact lookup validation)
 	$(call run-lane,test-sysroot-symlink-escape,sysroot relative-dirfd symlink escape validation)
@@ -612,6 +614,26 @@ test-sysroot-host-fallback: $(ELFUSE_BIN) $(BUILD_DIR)/test-sysroot-host-fallbac
 	$(ELFUSE_BIN) --sysroot "$$sysroot" \
 	    $(BUILD_DIR)/test-sysroot-host-fallback \
 	    "$$hostdir" "$$mirror/final.txt" "$$mirror/both.txt"
+
+## Links in a host directory outside the sysroot whose absolute targets exist
+## only in the sysroot, as a venv's bin/python does. host-abs points at a host
+## file the sysroot lacks, which must still resolve on the host.
+test-sysroot-host-links: $(ELFUSE_BIN) $(BUILD_DIR)/test-sysroot-host-links
+	@$(SYSROOT_SCRATCH); \
+	sysroot="$$tmpdir/sysroot"; \
+	hostdir="$$tmpdir/host"; \
+	mkdir -p "$$sysroot/opt/py" "$$hostdir"; \
+	printf 'in-sysroot\n' > "$$sysroot/opt/py/real.txt"; \
+	cp $(BUILD_DIR)/test-sysroot-host-links "$$sysroot/opt/py/self"; \
+	printf 'host-plain\n' > "$$hostdir/plain.txt"; \
+	ln -s /opt/py/real.txt "$$hostdir/abs-file"; \
+	ln -s /opt/py "$$hostdir/abs-dir"; \
+	ln -s abs-dir "$$hostdir/rel-to-abs"; \
+	ln -s /opt/py/self "$$hostdir/self"; \
+	ln -s "$$hostdir/plain.txt" "$$hostdir/host-abs"; \
+	ln -s "$$hostdir/loop" "$$hostdir/loop"; \
+	$(ELFUSE_BIN) --sysroot "$$sysroot" \
+	    $(BUILD_DIR)/test-sysroot-host-links "$$hostdir"
 
 ## Stages a directory under the runner's own /tmp, the one prefix the guest
 ## addresses through the redirect rather than through the host-literal fallback,

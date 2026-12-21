@@ -2091,6 +2091,24 @@ itself rather than a discarded verdict, so it also honors the caller's create
 intent: missing sysroot parents are materialized exactly as they would be for
 the absolute spelling.
 
+### Links In Host Directories
+
+A name the sysroot does not claim goes to the host as written, and the host
+kernel then follows every link on it. A relative target means the same thing to
+both kernels, but an absolute one does not: Linux reads it from the guest's
+root, the host from its own. A venv in a host checkout whose `bin/python` points
+at `/opt/uv/python/...` names an interpreter that exists only in the sysroot.
+
+`path_follow_host_links()` closes that gap after the resolvers have run. For a
+name left on the host, absolute or measured from a host descriptor, it walks
+the components with `lstat`, follows relative links itself only to see past
+them, and stops at the first link with an absolute target. The target, with the
+rest of the name after it, goes back through the same resolver as a guest path,
+so it lands in the sysroot when the sysroot holds it and on the host when it
+does not, as the same path typed by the guest would. Links followed on the host
+count toward `MAXSYMLINKS` with the resolver's own, and a chain that loops is
+`ELOOP`. A name that crosses no such link reaches the host unchanged.
+
 ### Why The No-Symlinks Precheck Has No Component Budget
 
 `openat2(RESOLVE_NO_SYMLINKS)` must fail with `ELOOP` if any component of the
