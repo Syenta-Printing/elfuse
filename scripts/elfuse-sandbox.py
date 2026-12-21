@@ -64,7 +64,21 @@ APT_PACKAGES = (
     "ca-certificates",
     "curl",
     "jq",
+    # A toolchain for Python packages without a linux/arm64 wheel, which uv
+    # builds from source: gdstk, for one, needs CMake, zlib, and Qhull.
+    "build-essential",
+    "pkg-config",
+    "cmake",
+    "ninja-build",
+    "python3-dev",
+    "zlib1g-dev",
+    "libqhull-dev",
 )
+# Pythons newer than the image's, installed by uv into the rootfs. uv finds
+# them on PATH, so a project that requires one runs without a download into
+# HOME.
+UV_PYTHONS = ("3.14",)
+UV_PYTHON_DIR = "/opt/uv/python"
 # Host files belong to the host uid, not the guest user, so git would refuse
 # every repository on the host as having dubious ownership.
 ROOTFS_GITCONFIG = "[safe]\n\tdirectory = *\n"
@@ -997,6 +1011,20 @@ def install_aws_cli(rootfs, version, work_dir):
     unpack_aws_cli(zip_path, rootfs)
 
 
+def rootfs_command(elfuse, rootfs, script, env=()):
+    """Return the elfuse argv that runs script as root against rootfs."""
+    command = [elfuse, "--sysroot", rootfs, "--user", "0:0", "--workdir", "/", "--clear-env"]
+    for key, value in (
+        ("PATH", DEFAULT_PATH),
+        ("HOME", "/root"),
+        ("LANG", "C.UTF-8"),
+        ("SSL_CERT_FILE", DEFAULT_CA_BUNDLE),
+        *env,
+    ):
+        command += ["--env", f"{key}={value}"]
+    return command + ["--", "/bin/sh", "-c", script]
+
+
 def apt_install_command(elfuse, rootfs, packages):
     """Return the elfuse argv that installs packages into rootfs with apt."""
     script = (
@@ -1004,15 +1032,21 @@ def apt_install_command(elfuse, rootfs, packages):
         "apt-get install -y -qq --no-install-recommends " + " ".join(packages) + "; "
         "apt-get clean; rm -rf /var/lib/apt/lists/*"
     )
-    command = [elfuse, "--sysroot", rootfs, "--user", "0:0", "--workdir", "/", "--clear-env"]
-    for key, value in (
-        ("PATH", DEFAULT_PATH),
-        ("HOME", "/root"),
-        ("LANG", "C.UTF-8"),
-        ("DEBIAN_FRONTEND", "noninteractive"),
-    ):
-        command += ["--env", f"{key}={value}"]
-    return command + ["--", "/bin/sh", "-c", script]
+    return rootfs_command(elfuse, rootfs, script, [("DEBIAN_FRONTEND", "noninteractive")])
+
+
+def uv_python_command(elfuse, rootfs, versions):
+    """Return the elfuse argv that installs Pythons into rootfs with its uv.
+
+    The interpreters go under UV_PYTHON_DIR and their python3.X links into
+    /usr/local/bin. uv's cache is removed so it is not sealed into the rootfs.
+    """
+    script = (
+        "set -e; uv python install --no-config " + " ".join(versions) + "; "
+        "rm -rf /root/.cache/uv"
+    )
+    env = [("UV_PYTHON_INSTALL_DIR", UV_PYTHON_DIR), ("UV_PYTHON_BIN_DIR", "/usr/local/bin")]
+    return rootfs_command(elfuse, rootfs, script, env)
 
 
 def write_rootfs_gitconfig(rootfs):
@@ -1026,16 +1060,21 @@ def write_rootfs_gitconfig(rootfs):
 def install_rootfs_tools(rootfs, work_dir):
     """Install the developer tools into an unsealed rootfs.
 
-    git and Python come from the image's apt, run under elfuse against the
-    rootfs; uv, gh, kubectl, and the AWS CLI are Linux release binaries
-    matching the host's versions where the host has them.
+    git, Python, and a build toolchain come from the image's apt, run under
+    elfuse against the rootfs; uv, gh, kubectl, and the AWS CLI are Linux
+    release binaries matching the host's versions where the host has them.
+    The rootfs's uv then installs UV_PYTHONS.
     """
+    elfuse = find_elfuse()
     print(f"Installing {', '.join(APT_PACKAGES)} with apt", file=sys.stderr)
-    if subprocess.run(apt_install_command(find_elfuse(), rootfs, APT_PACKAGES)).returncode:
+    if subprocess.run(apt_install_command(elfuse, rootfs, APT_PACKAGES)).returncode:
         raise Error("apt-get install failed in the rootfs")
     write_rootfs_gitconfig(rootfs)
     bin_dir = resolve_in_root(rootfs, "/usr/local/bin")
     install_linux_uv(bin_dir, host_uv_version(), work_dir)
+    print(f"Installing Python {', '.join(UV_PYTHONS)} with uv", file=sys.stderr)
+    if subprocess.run(uv_python_command(elfuse, rootfs, UV_PYTHONS)).returncode:
+        raise Error("uv python install failed in the rootfs")
     install_linux_gh(bin_dir, host_version(r"gh version (\d+\.\d+\.\d+)", "gh", "--version"), work_dir)
     kube = host_version(r'"gitVersion": "(v\d+\.\d+\.\d+)"', "kubectl", "version", "--client", "-o", "json")
     install_linux_kubectl(bin_dir, kube, work_dir)

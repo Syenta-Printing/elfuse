@@ -59,7 +59,9 @@ to HOME. `--no-tools` skips them.
 | Tool | Source |
 |------|--------|
 | `git`, `python3`, `python`, `pip3`, `venv`, `curl`, `jq` | The image's `apt`, run under `elfuse` against the unsealed rootfs |
+| `gcc`, `g++`, `make`, `cmake`, `ninja`, `pkg-config`; Python, zlib, and Qhull headers | The image's `apt`, so `uv` can build packages that have no linux/arm64 wheel (such as `gdstk`) |
 | `uv`, `uvx` | Linux release matching the host `uv --version`, SHA-256 checked |
+| `python3.14` | `uv python install` under `elfuse`, into `/opt/uv/python` with the link in `/usr/local/bin`; `uv` finds it on `PATH` |
 | `gh` | Linux release matching the host `gh --version`, checked against the release checksums |
 | `kubectl` | Linux release matching the host client version, SHA-256 checked |
 | `aws` | AWS CLI v2 bundle matching the host `aws --version`, under `/usr/local/aws-cli`; HTTPS only, since AWS publishes no checksum |

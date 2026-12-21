@@ -149,6 +149,14 @@ class TestElfuseSandbox(unittest.TestCase):
         self.assertEqual(argv[-4:-1], ["--", "/bin/sh", "-c"])
         self.assertIn("--no-install-recommends git python3;", argv[-1])
 
+    def test_uv_python_command(self):
+        argv = MOD.uv_python_command("/e/elfuse", "/r", ("3.14",))
+        self.assertEqual(argv[:5], ["/e/elfuse", "--sysroot", "/r", "--user", "0:0"])
+        self.assertIn(f"UV_PYTHON_INSTALL_DIR={MOD.UV_PYTHON_DIR}", argv)
+        self.assertIn("UV_PYTHON_BIN_DIR=/usr/local/bin", argv)
+        self.assertIn(f"SSL_CERT_FILE={MOD.DEFAULT_CA_BUNDLE}", argv)
+        self.assertIn("uv python install --no-config 3.14;", argv[-1])
+
     def test_write_rootfs_gitconfig(self):
         with tempfile.TemporaryDirectory() as rootfs:
             os.makedirs(os.path.join(rootfs, "etc"))
