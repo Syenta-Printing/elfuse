@@ -38,7 +38,10 @@ scripts/elfuse-sandbox.py run kiro-lab kiro-cli whoami
 # Share host ~/.aws and ~/.kube (symlinks, read-write; opt-in)
 scripts/elfuse-sandbox.py link-creds kiro-lab [--aws] [--kube]
 
-# Forward the host ssh-agent to every run (opt-in; --no-ssh-agent stops it)
+# Share host ~/.ssh: keys, known_hosts and config (opt-in; --no-ssh stops it)
+scripts/elfuse-sandbox.py link-creds kiro-lab --ssh
+
+# Or forward the host ssh-agent, keeping keys on the host (--no-ssh-agent stops it)
 scripts/elfuse-sandbox.py link-creds kiro-lab --ssh-agent
 
 # Print Zed agent_servers configuration snippet
@@ -101,9 +104,24 @@ host's `SSH_AUTH_SOCK` to the guest, so `ssh` and `git` over SSH sign with the
 keys loaded in the host agent while the private keys stay on the host. Anything
 in the sandbox can ask the agent to sign while a run is live. The socket is
 read at each run, because launchd names a new one per login, and passed under
-its `/private/var` spelling: the guest reads `/var` from the sysroot. The host
-`~/.ssh/config` is not shared, since macOS options such as `UseKeychain` are
-errors to Linux `ssh`; known hosts go to the sandbox's own `~/.ssh`.
+its `/private/var` spelling: the guest reads `/var` from the sysroot.
+
+`link-creds --ssh` shares the host `~/.ssh` itself, private keys included, so
+anything in the sandbox can read the keys, not only use them. Every run then
+does three things in the guest's view:
+
+- Root's passwd home is the sandbox HOME, so OpenSSH, which takes `~` from the
+  passwd entry rather than `$HOME`, looks in `HOME/.ssh`.
+- `HOME/.ssh` holds one link per host `~/.ssh` entry, refreshed each run. Writes
+  to `known_hosts` go to the host file.
+- The host `~/.ssh/config` is copied to the top of `/etc/ssh/ssh_config` in the
+  run's shadow, where its values take precedence over the image defaults.
+
+The config cannot stay at `~/.ssh/config`: OpenSSH refuses a user config, or
+any `Include`d file, that its uid does not own, and the guest's root sees every
+host file as owned by the host user. A host config that uses macOS-only options
+such as `UseKeychain` needs `IgnoreUnknown UseKeychain` at its top, or Linux
+`ssh` rejects it.
 
 ## Environment Isolation
 

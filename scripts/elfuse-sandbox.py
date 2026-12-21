@@ -99,7 +99,7 @@ XDG_SUBDIRS = (
 USAGE = """\
 usage: elfuse-sandbox.py provision NAME [--image REF] [--kiro] [--kiro-url URL] [--account EMAIL] [--share-host-kiro] [--no-tools] [--force]
        elfuse-sandbox.py link-kiro NAME [--host-home DIR]
-       elfuse-sandbox.py link-creds NAME [--aws] [--kube] [--ssh-agent | --no-ssh-agent] [--host-home DIR]
+       elfuse-sandbox.py link-creds NAME [--aws] [--kube] [--ssh | --no-ssh] [--ssh-agent | --no-ssh-agent] [--host-home DIR]
        elfuse-sandbox.py run NAME [--workdir GUEST_DIR] [--env KEY=VALUE]... [--] CMD [ARG...]
        elfuse-sandbox.py login NAME [--account EMAIL] [--license pro|free] [--region REGION] [--use-device-flow]
        elfuse-sandbox.py list
@@ -1078,6 +1078,7 @@ def install_rootfs_tools(rootfs, work_dir):
 
 
 CRED_DIRS = {"--aws": ".aws", "--kube": ".kube"}
+SSH_SYSTEM_CONFIG = "/etc/ssh/ssh_config"
 
 
 def host_ssh_agent_env(meta, host_env=None):
@@ -1093,12 +1094,89 @@ def host_ssh_agent_env(meta, host_env=None):
     return {"SSH_AUTH_SOCK": os.path.realpath(sock)}
 
 
+def set_root_home(rootfs, home):
+    """Give the guest root the sandbox HOME as its passwd home for one run.
+
+    $HOME already names it, but OpenSSH and other getpwuid readers take the
+    passwd entry, /root, so they missed HOME/.ssh. The edit lands in the run's
+    shadow; the sealed rootfs keeps /root.
+    """
+    path = resolve_in_root(rootfs, "/etc/passwd")
+    try:
+        with open(path) as f:
+            lines = f.read().split("\n")
+    except FileNotFoundError:
+        return
+    for i, line in enumerate(lines):
+        fields = line.split(":")
+        if len(fields) == 7 and fields[2] == "0":
+            fields[5] = home
+            lines[i] = ":".join(fields)
+    with open(path, "w") as f:
+        f.write("\n".join(lines))
+
+
+def sync_host_ssh(home, host_ssh):
+    """Mirror host_ssh into HOME/.ssh as one link per entry, config aside.
+
+    OpenSSH refuses a user config its uid does not own, and the guest's root
+    sees every host file as the host user's, so config reaches the guest
+    through prepend_host_ssh_config instead. Links this made for entries the host
+    has since removed go; the guest's own files there stay.
+    """
+    dest = os.path.join(home, ".ssh")
+    if os.path.islink(dest):
+        os.unlink(dest)
+    os.makedirs(dest, mode=0o700, exist_ok=True)
+    names = set(os.listdir(host_ssh)) - {"config"}
+    for name in os.listdir(dest):
+        path = os.path.join(dest, name)
+        target = os.readlink(path) if os.path.islink(path) else ""
+        if target.startswith(host_ssh + "/") and name not in names:
+            os.unlink(path)
+    for name in sorted(names):
+        path = os.path.join(dest, name)
+        if not os.path.lexists(path):
+            os.symlink(os.path.join(host_ssh, name), path)
+
+
+def prepend_host_ssh_config(rootfs, host_ssh):
+    """Put host_ssh/config at the top of the guest's system ssh config.
+
+    OpenSSH checks the owner of a user config and of every Include, and the
+    guest's root sees each host file as the host user's, so both are refused.
+    The system config itself is read unchecked. Its first value wins, so the
+    host settings come first. Written into the run's shadow from the current
+    host file each run; the sealed rootfs keeps its own.
+    """
+    conf = os.path.join(host_ssh, "config")
+    path = resolve_in_root(rootfs, SSH_SYSTEM_CONFIG)
+    if not os.path.isfile(conf) or not os.path.isfile(path):
+        return
+    with open(conf) as f:
+        host = f.read()
+    with open(path) as f:
+        system = f.read()
+    with open(path, "w") as f:
+        f.write(f"# From {conf}, prepended by elfuse-sandbox.py for this run\n")
+        f.write(host.rstrip("\n") + "\n\n" + system)
+
+
+def save_meta(meta_path, meta):
+    """Replace sandbox.json with meta."""
+    with open(meta_path + ".tmp", "w") as f:
+        json.dump(meta, f, indent=2)
+        f.write("\n")
+    os.replace(meta_path + ".tmp", meta_path)
+
+
 def cmd_link_creds(argv):
     """Share host credentials with a sandbox (opt-in).
 
-    Symlinks host ~/.aws and ~/.kube into the sandbox HOME (read-write), and
-    with --ssh-agent forwards the host ssh-agent, so the guest signs with the
-    host keys without holding them.
+    Symlinks host ~/.aws and ~/.kube into the sandbox HOME (read-write). With
+    --ssh, each run sees the host ~/.ssh: its entries through links in
+    HOME/.ssh and its config at the top of the system config. With --ssh-agent, each
+    run forwards the host ssh-agent instead, so keys stay on the host.
     """
     if not argv:
         raise Error("link-creds: missing sandbox name")
@@ -1106,10 +1184,14 @@ def cmd_link_creds(argv):
     host_home = os.path.realpath(os.path.expanduser("~"))
     picked = []
     ssh_agent = None
+    ssh = None
     i = 1
     while i < len(argv):
         if argv[i] in CRED_DIRS:
             picked.append(CRED_DIRS[argv[i]])
+            i += 1
+        elif argv[i] in ("--ssh", "--no-ssh"):
+            ssh = argv[i] == "--ssh"
             i += 1
         elif argv[i] in ("--ssh-agent", "--no-ssh-agent"):
             ssh_agent = argv[i] == "--ssh-agent"
@@ -1119,21 +1201,36 @@ def cmd_link_creds(argv):
             i += 2
         else:
             raise Error(f"link-creds: unknown option {argv[i]}")
-    if not picked and ssh_agent is None:
+    if not picked and ssh_agent is None and ssh is None:
         picked = list(CRED_DIRS.values())
     sandbox_dir = os.path.join(open_store(), name)
     meta_path = os.path.join(sandbox_dir, "sandbox.json")
     if not os.path.isfile(meta_path):
         raise Error(f"sandbox {name!r} not found; run provision first")
+    meta = load_json(meta_path)
     if ssh_agent is not None:
-        meta = load_json(meta_path)
         meta["ssh_agent"] = ssh_agent
-        with open(meta_path + ".tmp", "w") as f:
-            json.dump(meta, f, indent=2)
-            f.write("\n")
-        os.replace(meta_path + ".tmp", meta_path)
         state = "forwards" if ssh_agent else "no longer forwards"
         print(f"Sandbox {name!r} {state} the host ssh-agent", file=sys.stderr)
+    if ssh is not None:
+        host_ssh = os.path.join(host_home, ".ssh")
+        home_dir = os.path.join(sandbox_dir, "home")
+        if ssh:
+            if not os.path.isdir(host_ssh):
+                raise Error(f"{host_ssh} not found")
+            meta["ssh_dir"] = host_ssh
+            sync_host_ssh(home_dir, host_ssh)
+            print(f"Sandbox {name!r} shares {host_ssh}", file=sys.stderr)
+        else:
+            meta.pop("ssh_dir", None)
+            dest = os.path.join(home_dir, ".ssh")
+            for entry in os.listdir(dest) if os.path.isdir(dest) else []:
+                path = os.path.join(dest, entry)
+                if os.path.islink(path) and os.readlink(path).startswith(host_ssh + "/"):
+                    os.unlink(path)
+            print(f"Sandbox {name!r} no longer shares {host_ssh}", file=sys.stderr)
+    if ssh_agent is not None or ssh is not None:
+        save_meta(meta_path, meta)
         if not picked:
             return
     home_dir = os.path.join(sandbox_dir, "home")
@@ -1183,6 +1280,11 @@ def cmd_run(argv):
     try:
         shadow = ["-noautofsck", "-shadow", os.path.join(run_dir, "shadow")]
         tool(*ATTACH, *shadow, "-mountpoint", root, dmg_path)
+        if (meta.get("user") or "0:0") == "0:0":
+            set_root_home(rootfs, home_dir)
+        if meta.get("ssh_dir") and os.path.isdir(meta["ssh_dir"]):
+            sync_host_ssh(home_dir, meta["ssh_dir"])
+            prepend_host_ssh_config(rootfs, meta["ssh_dir"])
         env = build_sandbox_env(
             home_dir,
             meta_env=meta.get("env") or {},
