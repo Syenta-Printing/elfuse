@@ -367,6 +367,10 @@ static int path_check_relative_sysroot_containment(guest_fd_t dirfd,
                                                    bool *in_sysroot,
                                                    char *host_out,
                                                    size_t host_outsz);
+static int dirfd_reconstruct_abs_path(guest_fd_t dirfd,
+                                      const char *path,
+                                      char *out,
+                                      size_t outsz);
 
 int path_parse_proc_name(const char *name)
 {
@@ -847,6 +851,91 @@ static int path_rewrite_usb_aliases(path_translation_t *tx,
     return 0;
 }
 
+/* Walk @host, a host path outside the sysroot, to the first symlink whose
+ * target is absolute, and splice that target into @out with the rest of the
+ * path after it. The host kernel would read such a target against the macOS
+ * root, where the guest names it from its own: a venv's bin/python pointing
+ * at /opt/... lives in the sysroot, not on the host. Relative links are
+ * followed here only to reach links past them, since the host resolves those
+ * the way Linux does. Each link followed counts in @walk toward MAXSYMLINKS.
+ *
+ * Returns 1 with @out filled, 0 when no such link lies on the path (including
+ * when a component is missing, which the caller's own syscall reports), or -1
+ * with errno set.
+ */
+static int path_host_absolute_link(const char *host,
+                                   bool follow_final,
+                                   path_walk_t *walk,
+                                   char *out,
+                                   size_t outsz)
+{
+    char cur[LINUX_PATH_MAX];
+    char next[LINUX_PATH_MAX];
+    char prefix[LINUX_PATH_MAX];
+    char target[LINUX_PATH_MAX];
+
+    if (str_copy_trunc(cur, host, sizeof(cur)) >= sizeof(cur)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    for (;;) {
+        const char *scan = cur;
+        const char *comp;
+        size_t len;
+        bool followed = false;
+
+        while (path_next_component(&scan, &comp, &len)) {
+            size_t end = (size_t) (comp - cur) + len;
+            bool is_final = scan[strspn(scan, "/")] == '\0';
+            struct stat st;
+
+            memcpy(prefix, cur, end);
+            prefix[end] = '\0';
+            if (lstat(prefix, &st) < 0)
+                return 0;
+            if (!S_ISLNK(st.st_mode) || (is_final && !follow_final))
+                continue;
+
+            if (walk->links >= MAXSYMLINKS) {
+                errno = ELOOP;
+                return -1;
+            }
+            ssize_t n = readlink(prefix, target, sizeof(target) - 1);
+            if (n < 0)
+                return -1;
+            target[n] = '\0';
+            walk->links++;
+
+            if (target[0] == '/')
+                return path_splice_link_target(NULL, 0, target, scan, out,
+                                               outsz) < 0
+                           ? -1
+                           : 1;
+
+            if (path_splice_link_target(cur, (size_t) (comp - cur), target,
+                                        scan, next, sizeof(next)) < 0)
+                return -1;
+            memcpy(cur, next, strlen(next) + 1);
+            followed = true;
+            break;
+        }
+        if (!followed)
+            return 0;
+    }
+}
+
+/* True when @host_path is absolute and lies outside the sysroot @sr. */
+static bool path_outside_sysroot(const char *host_path, const char *sr)
+{
+    size_t sr_len = strlen(sr);
+
+    if (host_path[0] != '/' || (sr_len == 1 && sr[0] == '/'))
+        return false;
+    return strncmp(host_path, sr, sr_len) != 0 ||
+           (host_path[sr_len] != '\0' && host_path[sr_len] != '/');
+}
+
 /* Resolve absolute guest @path with the sysroot resolver that @lookup_flags
  * select.
  */
@@ -863,6 +952,61 @@ static const char *path_resolve_sysroot_by_flags(const char *path,
     if (lookup_flags & PATH_TR_NOFOLLOW)
         return path_resolve_sysroot_nofollow_path(path, buf, bufsz, walk);
     return path_resolve_sysroot_path(path, buf, bufsz, walk);
+}
+
+/* A name that resolved to the host may pass through a host symlink whose target
+ * is absolute. Linux reads that target from the guest's root, so splice it in
+ * and resolve the result as a guest path, as the sysroot resolvers do for a
+ * link they hold; repeat while the answer lands on the host again. A relative
+ * name is measured from @dirfd, and moves to an absolute spelling only when a
+ * link is spliced. Nothing changes for a path that crosses no such link.
+ *
+ * Returns 0, or -1 with errno set.
+ */
+static int path_follow_host_links(path_translation_t *tx,
+                                  guest_fd_t dirfd,
+                                  unsigned int lookup_flags,
+                                  path_walk_t *walk)
+{
+    char sr[LINUX_PATH_MAX];
+    char host[LINUX_PATH_MAX];
+    char spliced[LINUX_PATH_MAX];
+    bool follow_final = !(lookup_flags & (PATH_TR_NOFOLLOW | PATH_TR_CREATE));
+
+    if (tx->fuse_path || !proc_sysroot_snapshot(sr, sizeof(sr)))
+        return 0;
+
+    if (tx->host_path[0] == '/') {
+        if (!path_outside_sysroot(tx->host_path, sr))
+            return 0;
+        str_copy_trunc(host, tx->host_path, sizeof(host));
+    } else if (dirfd_reconstruct_abs_path(dirfd, tx->host_path, host,
+                                          sizeof(host)) < 0 ||
+               !path_outside_sysroot(host, sr)) {
+        return 0;
+    }
+
+    for (;;) {
+        int rc = path_host_absolute_link(host, follow_final, walk, spliced,
+                                         sizeof(spliced));
+        if (rc <= 0)
+            return rc;
+
+        const char *resolved = path_resolve_sysroot_by_flags(
+            spliced, lookup_flags, tx->host_buf, sizeof(tx->host_buf), walk);
+        if (!resolved)
+            return -1;
+        if (resolved != tx->host_buf &&
+            str_copy_trunc(tx->host_buf, resolved, sizeof(tx->host_buf)) >=
+                sizeof(tx->host_buf)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        tx->host_path = tx->host_buf;
+        if (!path_outside_sysroot(tx->host_buf, sr))
+            return 0;
+        str_copy_trunc(host, tx->host_buf, sizeof(host));
+    }
 }
 
 /* Point every path in @tx at @path and clear the flags. */
@@ -1135,6 +1279,13 @@ int path_translate_at(guest_fd_t dirfd,
         }
         tx->host_path = tx->host_buf;
     }
+
+    /* A relative name the sysroot claims was settled above, from its
+     * descriptor; only a name left to the host is walked for host links.
+     */
+    if (tx->host_path && !relative_in_sysroot && !climbed_root &&
+        path_follow_host_links(tx, dirfd, lookup_flags, &walk) < 0)
+        tx->host_path = NULL;
 
     if (!tx->host_path) {
         /* Resolvers set errno on every failure path; only synthesize one if a

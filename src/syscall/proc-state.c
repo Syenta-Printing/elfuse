@@ -1397,9 +1397,13 @@ static const char *proc_resolve_sysroot_path_flags(const char *path,
      * syscall on the sysroot spelling so dangling links report normally.
      */
     if (followed_link) {
-        if (!followed_relative_link &&
-            sysroot_path_exists(path_to_check, follow_final))
-            return copy_host_fallback_path(path_to_check, buf, bufsz);
+        if (!followed_relative_link) {
+            if (sysroot_path_exists(path_to_check, follow_final))
+                return copy_host_fallback_path(path_to_check, buf, bufsz);
+            /* A host chain that loops owes ELOOP, not the sysroot ENOENT. */
+            if (errno == ELOOP)
+                return NULL;
+        }
 
         if (followed_relative_link &&
             sysroot_path_exists(path_to_check, follow_final)) {
