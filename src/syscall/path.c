@@ -847,6 +847,24 @@ static int path_rewrite_usb_aliases(path_translation_t *tx,
     return 0;
 }
 
+/* Resolve absolute guest @path with the sysroot resolver that @lookup_flags
+ * select.
+ */
+static const char *path_resolve_sysroot_by_flags(const char *path,
+                                                 unsigned int lookup_flags,
+                                                 char *buf,
+                                                 size_t bufsz,
+                                                 const path_walk_t *walk)
+{
+    if (lookup_flags & PATH_TR_CREATE)
+        return path_resolve_sysroot_create_path(
+            path, buf, bufsz, (lookup_flags & PATH_TR_CREATE_PARENTS) != 0,
+            walk);
+    if (lookup_flags & PATH_TR_NOFOLLOW)
+        return path_resolve_sysroot_nofollow_path(path, buf, bufsz, walk);
+    return path_resolve_sysroot_path(path, buf, bufsz, walk);
+}
+
 /* Point every path in @tx at @path and clear the flags. */
 static void path_tx_init(path_translation_t *tx, const char *path)
 {
@@ -1017,17 +1035,9 @@ int path_translate_at(guest_fd_t dirfd,
         lookup_flags &= ~PATH_TR_NOFOLLOW;
 
     errno = 0;
-    if (lookup_flags & PATH_TR_CREATE) {
-        tx->host_path = path_resolve_sysroot_create_path(
-            tx->guest_path, tx->host_buf, sizeof(tx->host_buf),
-            (lookup_flags & PATH_TR_CREATE_PARENTS) != 0, &walk);
-    } else if (lookup_flags & PATH_TR_NOFOLLOW) {
-        tx->host_path = path_resolve_sysroot_nofollow_path(
-            tx->guest_path, tx->host_buf, sizeof(tx->host_buf), &walk);
-    } else {
-        tx->host_path = path_resolve_sysroot_path(tx->guest_path, tx->host_buf,
+    tx->host_path = path_resolve_sysroot_by_flags(tx->guest_path, lookup_flags,
+                                                  tx->host_buf,
                                                   sizeof(tx->host_buf), &walk);
-    }
 
     /* The resolvers above key off guest_path[0] == '/': a relative path is
      * handed back untouched because they have no dirfd context to rebuild a
