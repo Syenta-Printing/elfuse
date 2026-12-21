@@ -64,6 +64,7 @@ APT_PACKAGES = (
     "ca-certificates",
     "curl",
     "jq",
+    "openssh-client",
     # A toolchain for Python packages without a linux/arm64 wheel, which uv
     # builds from source: gdstk, for one, needs CMake, zlib, and Qhull.
     "build-essential",
