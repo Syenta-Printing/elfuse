@@ -2572,6 +2572,49 @@ void syscall_restart_cancel(hv_vcpu_t vcpu)
     hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t) cpu_restart_req.result);
 }
 
+/* The calls whose interrupted wait Linux reports as ERESTARTSYS, so a handler
+ * installed with SA_RESTART resumes them (signal(7), "Interruption of system
+ * calls and library functions by signal handlers"). A call whose wait spent
+ * part of a guest deadline opts out through syscall_restart_forbid; poll,
+ * epoll_wait, nanosleep and the timed futex waits are not listed at all,
+ * since Linux reports EINTR for them whatever the handler's flags.
+ */
+static bool syscall_sa_restartable(uint64_t nr)
+{
+    switch (nr) {
+    case SYS_read:
+    case SYS_write:
+    case SYS_readv:
+    case SYS_writev:
+    case SYS_pread64:
+    case SYS_pwrite64:
+    case SYS_preadv:
+    case SYS_pwritev:
+    case SYS_wait4:
+    case SYS_waitid:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool syscall_restart_keep_for_handler(hv_vcpu_t vcpu, uint64_t *nr_out)
+{
+    if (!cpu_restart_req.armed || !syscall_sa_restartable(cpu_restart_req.nr))
+        return false;
+    uint64_t elr = 0;
+    hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &elr);
+    if (elr != cpu_restart_req.elr_rewound)
+        return false;
+
+    /* The frame owns the rewind now, so the record is spent: the next dispatch
+     * is the handler's, not the restart.
+     */
+    cpu_restart_req.armed = false;
+    *nr_out = cpu_restart_req.nr;
+    return true;
+}
+
 /* A restart that survived to here was taken, and ELR_EL1 plus the syscall
  * number prove it: on SVC entry ELR is the address after the instruction, which
  * matches only if this is the same SVC the arm rewound to. Anything that moved
@@ -2797,16 +2840,26 @@ static void syscall_log_result(guest_t *g,
 /* Arm a restart rather than report EINTR; syscall_restart_arm in syscall/proc.h
  * holds the contract, and syscall_restart_forbid the waits that opt out.
  *
- * No signal test here, deliberately. A queued signal may still be discarded at
- * delivery (SIG_IGN, default-ignore), so refusing on one would hand back the
- * very EINTR this removes. Only a delivery that commits to a handler frame
- * cancels.
+ * The only signal test refuses a handler without SA_RESTART. A queued signal
+ * may still be discarded at delivery (SIG_IGN, default-ignore), so refusing on
+ * any pending signal would hand back the very EINTR this removes; a delivery
+ * that commits to a handler frame decides the rest.
  */
 static bool syscall_restart_try_arm(hv_vcpu_t vcpu, uint64_t x8, int64_t result)
 {
-    if (result != -LINUX_EINTR || cpu_restart_req.forbidden ||
-        !thread_stop_is_leader_work_only())
+    if (result != -LINUX_EINTR || cpu_restart_req.forbidden)
         return false;
+
+    /* Outside leader work the EINTR is a signal's. A restartable call is armed
+     * unless a handler about to run lacks SA_RESTART; with no deliverable signal
+     * left (a sibling thread took a process-directed one) Linux restarts too.
+     */
+    if (!thread_stop_is_leader_work_only()) {
+        bool all_restart = false;
+        if (!syscall_sa_restartable(x8) ||
+            (signal_pending_interruption(&all_restart) && !all_restart))
+            return false;
+    }
     uint64_t elr = 0;
     hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &elr);
     if (elr < 4)

@@ -418,26 +418,31 @@ const char *proc_resolve_sysroot_create_path(const char *path,
  */
 #define SYSCALL_EXEC_HAPPENED (-0x10000)
 
-/* SVC restart across an execve handed to the group leader.
+/* SVC restart for a wait that reported EINTR.
  *
- * The leader is woken out of a blocking wait so its run loop can pick the
- * execve up, and the wait reports EINTR that no signal explains. The dispatch
- * epilogue arms a restart instead of reporting it: X0 keeps the argument the
- * guest passed and ELR_EL1 steps back over the SVC, so the ERET re-executes the
- * syscall once the handoff has been serviced.
+ * Two interruptions arm it. The group leader is woken out of a blocking wait so
+ * its run loop can pick up an execve handed to it, and the wait reports EINTR
+ * that no signal explains. And a signal interrupts a call Linux answers with
+ * ERESTARTSYS (syscall_sa_restartable in syscall.c) while no handler that
+ * would run lacks SA_RESTART. The dispatch epilogue arms a restart instead of
+ * reporting EINTR: X0 keeps the argument the guest passed and ELR_EL1 steps
+ * back over the SVC, so the ERET re-executes the syscall.
  *
- * A signal delivered before the guest resumes cancels it. Two reasons, and
- * either alone would be enough. The EINTR becomes one Linux can produce, since
- * a signal really did arrive. And the frame the handler returns through carries
- * the live X8, which by then is the TLBI wire value the shim epilogue wrote
- * rather than the syscall number the shim would have restored from its own
- * saved frame. A rewound PC makes rt_sigreturn re-execute that SVC as the call
- * the wire value names. Leaving the PC past the SVC narrows that rather than
- * closing it, because the instruction after an SVC can be another SVC; that
- * residue is described beside exec_drop_frame in core/shim.S, and out of reach
- * of this cancel. The drop-frame marker is the other value that displaces the
- * guest's X8, and signal.c keeps that one out of both the frame and the ERET on
- * its own.
+ * A handler frame committed to before the guest resumes cancels it, unless the
+ * handler has SA_RESTART and the call is restartable; then
+ * syscall_restart_keep_for_handler hands the frame the syscall number for its
+ * X8, and rt_sigreturn re-executes the SVC after the handler, as Linux does.
+ * A cancel has two reasons, and either alone would be enough. The EINTR becomes
+ * one Linux can produce, since a signal really did arrive. And the frame the
+ * handler returns through carries the live X8, which by then is the TLBI wire
+ * value the shim epilogue wrote rather than the syscall number the shim would
+ * have restored from its own saved frame. A rewound PC makes rt_sigreturn
+ * re-execute that SVC as the call the wire value names. Leaving the PC past
+ * the SVC narrows that rather than closing it, because the instruction after
+ * an SVC can be another SVC; that residue is described beside exec_drop_frame
+ * in core/shim.S, and out of reach of this cancel. The drop-frame marker is the
+ * other value that displaces the guest's X8, and signal.c keeps that one out of
+ * both the frame and the ERET on its own.
  *
  * Cancel is a no-op unless ELR_EL1 still holds the value the arm wrote, so a
  * later delivery on an unrelated path cannot disturb a guest that has moved on.
@@ -447,6 +452,13 @@ void syscall_restart_arm(hv_vcpu_t vcpu,
                          uint64_t nr,
                          int64_t result);
 void syscall_restart_cancel(hv_vcpu_t vcpu);
+
+/* Keep an armed restart across the handler frame being built: true, with the
+ * syscall number in @nr_out for the frame's X8, when the arm is still the one
+ * ELR_EL1 holds and its call is restartable. The caller has already checked
+ * the handler's SA_RESTART. False leaves the arm for syscall_restart_cancel.
+ */
+bool syscall_restart_keep_for_handler(hv_vcpu_t vcpu, uint64_t *nr_out);
 
 /* Refuse an SVC restart for the syscall now running. Called by a wait that has
  * already consumed part of a deadline the guest supplied: re-running the

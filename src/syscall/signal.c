@@ -3238,7 +3238,9 @@ static int deliver_signal_locked(hv_vcpu_t vcpu,
      * value rather than the syscall number, and rt_sigreturn would re-execute
      * the SVC as whatever syscall that value names. Undoing the rewind also
      * gives the guest back the EINTR it was going to get, which this signal now
-     * explains. See syscall_restart_arm in syscall/proc.h.
+     * explains. The exception is an SA_RESTART handler over a restartable call:
+     * the rewind stays and the frame's X8 is corrected below, so the call
+     * resumes after the handler. See syscall_restart_arm in syscall/proc.h.
      *
      * Only on the syscall-return path, though. A vCPU kicked at EL0 after the
      * ERET has already taken the restart: PC sits on the rewound SVC with the
@@ -3260,7 +3262,10 @@ static int deliver_signal_locked(hv_vcpu_t vcpu,
     uint64_t cur_cpsr = 0;
     hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &cur_cpsr);
     bool el0_preempt = (cur_cpsr & 0xfULL) == 0;
-    if (!el0_preempt)
+    uint64_t restart_nr = 0;
+    bool restart_kept = !el0_preempt && (act->sa_flags & LINUX_SA_RESTART) &&
+                        syscall_restart_keep_for_handler(vcpu, &restart_nr);
+    if (!el0_preempt && !restart_kept)
         syscall_restart_cancel(vcpu);
 
     /* 1. Save current vCPU state.
@@ -3303,6 +3308,13 @@ static int deliver_signal_locked(hv_vcpu_t vcpu,
         saved_regs[8] = sigreturn_x8.x8;
         sigreturn_x8.valid = false;
     }
+
+    /* A kept restart resumes at the rewound SVC with the guest's X0 still in
+     * place, so the frame hands back the syscall number rather than the wire
+     * value the live X8 holds.
+     */
+    if (restart_kept)
+        saved_regs[8] = restart_nr;
 
     /* 1b. rseq abort: if the thread is in a restartable sequence critical
      * section, abort it. Linux does this on every signal delivery.
