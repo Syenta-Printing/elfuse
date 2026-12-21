@@ -157,6 +157,58 @@ class TestElfuseSandbox(unittest.TestCase):
         self.assertIn(f"SSL_CERT_FILE={MOD.DEFAULT_CA_BUNDLE}", argv)
         self.assertIn("uv python install --no-config 3.14;", argv[-1])
 
+    def test_host_ssh_agent_env(self):
+        sock = {"SSH_AUTH_SOCK": "/var/run/com.apple.launchd.X/Listeners"}
+        self.assertEqual(MOD.host_ssh_agent_env({}, sock), {})
+        self.assertEqual(MOD.host_ssh_agent_env({"ssh_agent": True}, {}), {})
+        got = MOD.host_ssh_agent_env({"ssh_agent": True}, sock)
+        self.assertEqual(got, {"SSH_AUTH_SOCK": os.path.realpath(sock["SSH_AUTH_SOCK"])})
+        self.assertTrue(got["SSH_AUTH_SOCK"].startswith("/private/var/"))
+
+    def test_set_root_home(self):
+        with tempfile.TemporaryDirectory() as rootfs:
+            os.makedirs(os.path.join(rootfs, "etc"))
+            path = os.path.join(rootfs, "etc", "passwd")
+            with open(path, "w") as f:
+                f.write("root:x:0:0:root:/root:/bin/bash\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\n")
+            MOD.set_root_home(rootfs, "/h/home")
+            with open(path) as f:
+                self.assertEqual(f.read(), "root:x:0:0:root:/h/home:/bin/bash\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\n")
+
+    def test_sync_host_ssh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = os.path.join(tmp, "host-ssh")
+            home = os.path.join(tmp, "home")
+            os.makedirs(host)
+            os.makedirs(home)
+            for name in ("config", "id_ed25519", "known_hosts", "gone"):
+                open(os.path.join(host, name), "w").close()
+            os.symlink(host, os.path.join(home, ".ssh"))
+            MOD.sync_host_ssh(home, host)
+            dest = os.path.join(home, ".ssh")
+            self.assertFalse(os.path.islink(dest))
+            self.assertEqual(sorted(os.listdir(dest)), ["gone", "id_ed25519", "known_hosts"])
+            self.assertEqual(os.readlink(os.path.join(dest, "id_ed25519")), os.path.join(host, "id_ed25519"))
+            os.unlink(os.path.join(host, "gone"))
+            open(os.path.join(dest, "own"), "w").close()
+            MOD.sync_host_ssh(home, host)
+            self.assertEqual(sorted(os.listdir(dest)), ["id_ed25519", "known_hosts", "own"])
+
+    def test_prepend_host_ssh_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = os.path.join(tmp, "host-ssh")
+            os.makedirs(host)
+            os.makedirs(os.path.join(tmp, "rootfs", "etc", "ssh"))
+            with open(os.path.join(host, "config"), "w") as f:
+                f.write("Host gh\n  IdentityFile ~/.ssh/k\n")
+            system = os.path.join(tmp, "rootfs", "etc", "ssh", "ssh_config")
+            with open(system, "w") as f:
+                f.write("Include /etc/ssh/ssh_config.d/*.conf\n")
+            MOD.prepend_host_ssh_config(os.path.join(tmp, "rootfs"), host)
+            with open(system) as f:
+                text = f.read()
+            self.assertLess(text.index("Host gh"), text.index("Include /etc/ssh"))
+
     def test_write_rootfs_gitconfig(self):
         with tempfile.TemporaryDirectory() as rootfs:
             os.makedirs(os.path.join(rootfs, "etc"))

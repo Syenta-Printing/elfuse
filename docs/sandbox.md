@@ -38,6 +38,12 @@ scripts/elfuse-sandbox.py run kiro-lab kiro-cli whoami
 # Share host ~/.aws and ~/.kube (symlinks, read-write; opt-in)
 scripts/elfuse-sandbox.py link-creds kiro-lab [--aws] [--kube]
 
+# Share host ~/.ssh: keys, known_hosts and config (opt-in; --no-ssh stops it)
+scripts/elfuse-sandbox.py link-creds kiro-lab --ssh
+
+# Or forward the host ssh-agent, keeping keys on the host (--no-ssh-agent stops it)
+scripts/elfuse-sandbox.py link-creds kiro-lab --ssh-agent
+
 # Print Zed agent_servers configuration snippet
 scripts/elfuse-sandbox.py zed-config kiro-lab
 
@@ -58,17 +64,17 @@ to HOME. `--no-tools` skips them.
 
 | Tool | Source |
 |------|--------|
-| `git`, `python3`, `python`, `pip3`, `venv`, `curl`, `jq` | The image's `apt`, run under `elfuse` against the unsealed rootfs |
+| `git`, `python3`, `python`, `pip3`, `venv`, `curl`, `jq`, `ssh` | The image's `apt`, run under `elfuse` against the unsealed rootfs |
 | `gcc`, `g++`, `make`, `cmake`, `ninja`, `pkg-config`; Python, zlib, and Qhull headers | The image's `apt`, so `uv` can build packages that have no linux/arm64 wheel (such as `gdstk`) |
-| `uv`, `uvx` | Linux release matching the host `uv --version`, SHA-256 checked |
+| `uv`, `uvx` | Linux release 0.13.2 (`UV_VERSION`), SHA-256 checked |
 | `python3.14` | `uv python install` under `elfuse`, into `/opt/uv/python` with the link in `/usr/local/bin`; `uv` finds it on `PATH` |
 | `gh` | Linux release matching the host `gh --version`, checked against the release checksums |
 | `kubectl` | Linux release matching the host client version, SHA-256 checked |
 | `aws` | AWS CLI v2 bundle matching the host `aws --version`, under `/usr/local/aws-cli`; HTTPS only, since AWS publishes no checksum |
 
-Each falls back to the latest release when the host lacks the tool. The
-host's own binaries are macOS executables and cannot run in the guest. An
-existing sandbox picks the tools up only by being rebuilt with
+`gh`, `kubectl` and `aws` fall back to the latest release when the host lacks
+the tool. The host's own binaries are macOS executables and cannot run in the
+guest. An existing sandbox picks the tools up only by being rebuilt with
 `provision --force`, because its rootfs is sealed; HOME is kept.
 
 `/etc/gitconfig` in the rootfs sets `safe.directory = *`. Host files belong to
@@ -92,6 +98,30 @@ alter them, and anything running in the sandbox can read the secrets. It refuses
 to replace a non-empty directory of the same name in the sandbox HOME. Exec
 plugins that call host binaries (for example `aws eks get-token`) need a Linux
 copy of that binary in the sandbox.
+
+`link-creds --ssh-agent` records in `sandbox.json` that every `run` passes the
+host's `SSH_AUTH_SOCK` to the guest, so `ssh` and `git` over SSH sign with the
+keys loaded in the host agent while the private keys stay on the host. Anything
+in the sandbox can ask the agent to sign while a run is live. The socket is
+read at each run, because launchd names a new one per login, and passed under
+its `/private/var` spelling: the guest reads `/var` from the sysroot.
+
+`link-creds --ssh` shares the host `~/.ssh` itself, private keys included, so
+anything in the sandbox can read the keys, not only use them. Every run then
+does three things in the guest's view:
+
+- Root's passwd home is the sandbox HOME, so OpenSSH, which takes `~` from the
+  passwd entry rather than `$HOME`, looks in `HOME/.ssh`.
+- `HOME/.ssh` holds one link per host `~/.ssh` entry, refreshed each run. Writes
+  to `known_hosts` go to the host file.
+- The host `~/.ssh/config` is copied to the top of `/etc/ssh/ssh_config` in the
+  run's shadow, where its values take precedence over the image defaults.
+
+The config cannot stay at `~/.ssh/config`: OpenSSH refuses a user config, or
+any `Include`d file, that its uid does not own, and the guest's root sees every
+host file as owned by the host user. A host config that uses macOS-only options
+such as `UseKeychain` needs `IgnoreUnknown UseKeychain` at its top, or Linux
+`ssh` rejects it.
 
 ## Environment Isolation
 
