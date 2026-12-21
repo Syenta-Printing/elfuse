@@ -38,6 +38,9 @@ scripts/elfuse-sandbox.py run kiro-lab kiro-cli whoami
 # Share host ~/.aws and ~/.kube (symlinks, read-write; opt-in)
 scripts/elfuse-sandbox.py link-creds kiro-lab [--aws] [--kube]
 
+# Forward the host ssh-agent to every run (opt-in; --no-ssh-agent stops it)
+scripts/elfuse-sandbox.py link-creds kiro-lab --ssh-agent
+
 # Print Zed agent_servers configuration snippet
 scripts/elfuse-sandbox.py zed-config kiro-lab
 
@@ -92,6 +95,15 @@ alter them, and anything running in the sandbox can read the secrets. It refuses
 to replace a non-empty directory of the same name in the sandbox HOME. Exec
 plugins that call host binaries (for example `aws eks get-token`) need a Linux
 copy of that binary in the sandbox.
+
+`link-creds --ssh-agent` records in `sandbox.json` that every `run` passes the
+host's `SSH_AUTH_SOCK` to the guest, so `ssh` and `git` over SSH sign with the
+keys loaded in the host agent while the private keys stay on the host. Anything
+in the sandbox can ask the agent to sign while a run is live. The socket is
+read at each run, because launchd names a new one per login, and passed under
+its `/private/var` spelling: the guest reads `/var` from the sysroot. The host
+`~/.ssh/config` is not shared, since macOS options such as `UseKeychain` are
+errors to Linux `ssh`; known hosts go to the sandbox's own `~/.ssh`.
 
 ## Environment Isolation
 
