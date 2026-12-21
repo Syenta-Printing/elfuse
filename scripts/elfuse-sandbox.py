@@ -95,7 +95,7 @@ XDG_SUBDIRS = (
 USAGE = """\
 usage: elfuse-sandbox.py provision NAME [--image REF] [--kiro] [--kiro-url URL] [--account EMAIL] [--share-host-kiro] [--no-tools] [--force]
        elfuse-sandbox.py link-kiro NAME [--host-home DIR]
-       elfuse-sandbox.py link-creds NAME [--aws] [--kube] [--host-home DIR]
+       elfuse-sandbox.py link-creds NAME [--aws] [--kube] [--ssh-agent | --no-ssh-agent] [--host-home DIR]
        elfuse-sandbox.py run NAME [--workdir GUEST_DIR] [--env KEY=VALUE]... [--] CMD [ARG...]
        elfuse-sandbox.py login NAME [--account EMAIL] [--license pro|free] [--region REGION] [--use-device-flow]
        elfuse-sandbox.py list
@@ -1085,27 +1085,62 @@ def install_rootfs_tools(rootfs, work_dir):
 CRED_DIRS = {"--aws": ".aws", "--kube": ".kube"}
 
 
+def host_ssh_agent_env(meta, host_env=None):
+    """Return the guest SSH_AUTH_SOCK when the sandbox forwards the host agent.
+
+    Resolved on every run, because launchd names a new socket per login. The
+    host spells it under /var, which the guest reads from the sysroot, so the
+    guest gets the /private spelling it reaches on the host.
+    """
+    sock = (os.environ if host_env is None else host_env).get("SSH_AUTH_SOCK")
+    if not meta.get("ssh_agent") or not sock:
+        return {}
+    return {"SSH_AUTH_SOCK": os.path.realpath(sock)}
+
+
 def cmd_link_creds(argv):
-    """Symlink host ~/.aws and ~/.kube into a sandbox HOME (opt-in, read-write)."""
+    """Share host credentials with a sandbox (opt-in).
+
+    Symlinks host ~/.aws and ~/.kube into the sandbox HOME (read-write), and
+    with --ssh-agent forwards the host ssh-agent, so the guest signs with the
+    host keys without holding them.
+    """
     if not argv:
         raise Error("link-creds: missing sandbox name")
     name = validate_name(argv[0])
     host_home = os.path.realpath(os.path.expanduser("~"))
     picked = []
+    ssh_agent = None
     i = 1
     while i < len(argv):
         if argv[i] in CRED_DIRS:
             picked.append(CRED_DIRS[argv[i]])
+            i += 1
+        elif argv[i] in ("--ssh-agent", "--no-ssh-agent"):
+            ssh_agent = argv[i] == "--ssh-agent"
             i += 1
         elif argv[i] == "--host-home" and i + 1 < len(argv):
             host_home = os.path.realpath(argv[i + 1])
             i += 2
         else:
             raise Error(f"link-creds: unknown option {argv[i]}")
-    picked = picked or list(CRED_DIRS.values())
+    if not picked and ssh_agent is None:
+        picked = list(CRED_DIRS.values())
     sandbox_dir = os.path.join(open_store(), name)
-    if not os.path.isfile(os.path.join(sandbox_dir, "sandbox.json")):
+    meta_path = os.path.join(sandbox_dir, "sandbox.json")
+    if not os.path.isfile(meta_path):
         raise Error(f"sandbox {name!r} not found; run provision first")
+    if ssh_agent is not None:
+        meta = load_json(meta_path)
+        meta["ssh_agent"] = ssh_agent
+        with open(meta_path + ".tmp", "w") as f:
+            json.dump(meta, f, indent=2)
+            f.write("\n")
+        os.replace(meta_path + ".tmp", meta_path)
+        state = "forwards" if ssh_agent else "no longer forwards"
+        print(f"Sandbox {name!r} {state} the host ssh-agent", file=sys.stderr)
+        if not picked:
+            return
     home_dir = os.path.join(sandbox_dir, "home")
     ensure_home_dirs(home_dir)
     linked = []
@@ -1156,7 +1191,7 @@ def cmd_run(argv):
         env = build_sandbox_env(
             home_dir,
             meta_env=meta.get("env") or {},
-            extra_env=opts["extra_env"],
+            extra_env={**host_ssh_agent_env(meta), **opts["extra_env"]},
         )
         guest_argv = list(opts["cmd"])
         guest_argv[0] = find_command(

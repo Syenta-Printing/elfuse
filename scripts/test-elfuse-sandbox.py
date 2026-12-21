@@ -157,6 +157,14 @@ class TestElfuseSandbox(unittest.TestCase):
         self.assertIn(f"SSL_CERT_FILE={MOD.DEFAULT_CA_BUNDLE}", argv)
         self.assertIn("uv python install --no-config 3.14;", argv[-1])
 
+    def test_host_ssh_agent_env(self):
+        sock = {"SSH_AUTH_SOCK": "/var/run/com.apple.launchd.X/Listeners"}
+        self.assertEqual(MOD.host_ssh_agent_env({}, sock), {})
+        self.assertEqual(MOD.host_ssh_agent_env({"ssh_agent": True}, {}), {})
+        got = MOD.host_ssh_agent_env({"ssh_agent": True}, sock)
+        self.assertEqual(got, {"SSH_AUTH_SOCK": os.path.realpath(sock["SSH_AUTH_SOCK"])})
+        self.assertTrue(got["SSH_AUTH_SOCK"].startswith("/private/var/"))
+
     def test_write_rootfs_gitconfig(self):
         with tempfile.TemporaryDirectory() as rootfs:
             os.makedirs(os.path.join(rootfs, "etc"))
