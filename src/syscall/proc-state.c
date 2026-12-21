@@ -1573,7 +1573,25 @@ const char *proc_resolve_sysroot_create_path(const char *path,
         parent_notdir = !parent_present && errno == ENOTDIR;
     }
 
+    char norm_path[LINUX_PATH_MAX];
+    bool has_norm =
+        lexical_normalize_absolute_path(norm_path, lookup, sizeof(norm_path));
+    const char *path_to_check = has_norm ? norm_path : lookup;
+    bool forced = is_sysroot_backed_temp_path(path_to_check) ||
+                  is_guest_system_path(path_to_check);
+
     if (parent_present) {
+        /* A name the host has and the sysroot lacks is the host's: a lookup
+         * falls back to it, so a create has to as well, and mkdir("/Users")
+         * owes EEXIST. Creating it in the sysroot instead, as the root's
+         * presence there would, lets a root-down mkdir of every prefix (CMake
+         * makes its build directory that way) rebuild a host path inside the
+         * sysroot, after which every name under it resolves there.
+         */
+        struct stat st;
+        if (!forced && !followed_link && lstat(buf, &st) < 0 &&
+            lstat(path, &st) == 0)
+            return path;
         if (!sysroot_path_is_contained(parent, sr, true)) {
             errno = ELOOP;
             return NULL;
@@ -1585,13 +1603,7 @@ const char *proc_resolve_sysroot_create_path(const char *path,
      * directories are forced to resolve there; everything else falls back to
      * the host literal, except after a link.
      */
-    char norm_path[LINUX_PATH_MAX];
-    bool has_norm =
-        lexical_normalize_absolute_path(norm_path, lookup, sizeof(norm_path));
-    const char *path_to_check = has_norm ? norm_path : lookup;
-
-    if (!is_sysroot_backed_temp_path(path_to_check) &&
-        !is_guest_system_path(path_to_check)) {
+    if (!forced) {
         /* A link's target whose parent the host holds would make this a host
          * create, which is refused. One whose parent it lacks, or one a file
          * cuts short, fails on the sysroot spelling, as on Linux.
