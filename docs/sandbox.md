@@ -71,11 +71,13 @@ to HOME. `--no-tools` skips them.
 | `gh` | Linux release matching the host `gh --version`, checked against the release checksums |
 | `kubectl` | Linux release matching the host client version, SHA-256 checked |
 | `aws` | AWS CLI v2 bundle matching the host `aws --version`, under `/usr/local/aws-cli`; HTTPS only, since AWS publishes no checksum |
+| `node`, `npm`, `npx` | Node.js Linux release matching the host `node --version`, checked against the release's `SHASUMS256.txt`, unpacked under `/usr/local` the way nodejs.org lays out a system install |
 
-`gh`, `kubectl` and `aws` fall back to the latest release when the host lacks
-the tool. The host's own binaries are macOS executables and cannot run in the
-guest. An existing sandbox picks the tools up only by being rebuilt with
-`provision --force`, because its rootfs is sealed; HOME is kept.
+`gh`, `kubectl` and `aws` fall back to the latest release, and `node` to the
+latest LTS, when the host lacks the tool. The host's own binaries are macOS
+executables and cannot run in the guest. An existing sandbox picks the tools
+up only by being rebuilt with `provision --force`, because its rootfs is
+sealed; HOME is kept.
 
 `/etc/gitconfig` in the rootfs sets `safe.directory = *`. Host files belong to
 the host uid while the guest runs as root, so git would otherwise refuse every

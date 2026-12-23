@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import stat
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -208,6 +209,53 @@ class TestElfuseSandbox(unittest.TestCase):
             with open(system) as f:
                 text = f.read()
             self.assertLess(text.index("Host gh"), text.index("Include /etc/ssh"))
+
+    def test_node_release_members(self):
+        import io
+        def archive(entries):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:xz") as tf:
+                for name, kind, extra in entries:
+                    info = tarfile.TarInfo(name)
+                    if kind == "dir":
+                        info.type = tarfile.DIRTYPE
+                        tf.addfile(info)
+                    elif kind == "sym":
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = extra
+                        tf.addfile(info)
+                    else:
+                        data = extra.encode()
+                        info.size = len(data)
+                        tf.addfile(info, io.BytesIO(data))
+            buf.seek(0)
+            return tarfile.open(fileobj=buf, mode="r:xz")
+
+        good = archive([
+            ("node-v1-linux-arm64", "dir", None),
+            ("node-v1-linux-arm64/README.md", "file", "x"),
+            ("node-v1-linux-arm64/bin/node", "file", "elf"),
+            ("node-v1-linux-arm64/bin/npm", "sym", "../lib/node_modules/npm/bin/npm-cli.js"),
+            ("node-v1-linux-arm64/lib/node_modules/npm/bin/npm-cli.js", "file", "js"),
+        ])
+        names = sorted(m.name for m in MOD.node_release_members(good, "node-v1-linux-arm64"))
+        self.assertEqual(names, ["bin/node", "bin/npm", "lib/node_modules/npm/bin/npm-cli.js"])
+        for bad in (
+            [("node-v1-linux-arm64/bin/../../etc/passwd", "file", "x")],
+            [("node-v1-linux-arm64/bin/evil", "sym", "../../../etc/shadow")],
+            [("node-v1-linux-arm64/bin/evil", "sym", "/etc/shadow")],
+        ):
+            with self.assertRaises(MOD.Error):
+                list(MOD.node_release_members(archive(bad), "node-v1-linux-arm64"))
+        with tempfile.TemporaryDirectory() as dest:
+            tf = archive([
+                ("node-v1-linux-arm64/bin/node", "file", "elf"),
+                ("node-v1-linux-arm64/bin/npm", "sym", "../lib/node_modules/npm/bin/npm-cli.js"),
+                ("node-v1-linux-arm64/lib/node_modules/npm/bin/npm-cli.js", "file", "js"),
+            ])
+            tf.extractall(dest, members=list(MOD.node_release_members(tf, "node-v1-linux-arm64")))
+            with open(os.path.join(dest, "bin", "npm")) as f:
+                self.assertEqual(f.read(), "js")
 
     def test_write_rootfs_gitconfig(self):
         with tempfile.TemporaryDirectory() as rootfs:
