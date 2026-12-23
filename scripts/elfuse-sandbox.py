@@ -58,6 +58,10 @@ UV_VERSION = "0.13.2"
 GH_RELEASES = "https://github.com/cli/cli/releases"
 GH_LATEST_API = "https://api.github.com/repos/cli/cli/releases/latest"
 K8S_RELEASES = "https://dl.k8s.io/release"
+NODE_DIST = "https://nodejs.org/dist"
+# The parts of a Node.js release archive that go under /usr/local; the
+# top-level README, LICENSE and CHANGELOG stay out.
+NODE_TREES = ("bin", "include", "lib", "share")
 AWS_CLI_URL = "https://awscli.amazonaws.com/awscli-exe-linux-aarch64{suffix}.zip"
 APT_PACKAGES = (
     "git",
@@ -996,6 +1000,58 @@ def unpack_aws_cli(zip_path, rootfs):
         os.chmod(link, 0o755)
 
 
+def node_release_members(tf, prefix):
+    """Yield the members of a Node.js archive to unpack, renamed below prefix.
+
+    Keeps only NODE_TREES, and refuses a climbing name and a link that leaves
+    the tree, since the archive comes off the network.
+    """
+    for m in tf.getmembers():
+        if os.path.isabs(m.name) or ".." in m.name.split("/"):
+            raise Error(f"unsafe path {m.name!r} in Node.js archive")
+        parts = os.path.normpath(m.name).split(os.sep)
+        if parts[0] != prefix or len(parts) < 2 or parts[1] not in NODE_TREES:
+            continue
+        rel = os.path.join(*parts[1:])
+        if m.issym():
+            target = os.path.normpath(os.path.join(os.path.dirname(rel), m.linkname))
+            if os.path.isabs(m.linkname) or target.split(os.sep)[0] == "..":
+                raise Error(f"unsafe link {m.name!r} -> {m.linkname!r} in Node.js archive")
+        elif m.islnk():
+            lparts = os.path.normpath(m.linkname).split(os.sep)
+            if lparts[0] != prefix or ".." in lparts or len(lparts) < 2:
+                raise Error(f"unsafe link {m.name!r} -> {m.linkname!r} in Node.js archive")
+            m.linkname = os.path.join(*lparts[1:])
+        elif not (m.isfile() or m.isdir()):
+            continue
+        m.name = rel
+        yield m
+
+
+def install_linux_node(rootfs, version, work_dir):
+    """Install the Linux Node.js matching version (or the latest LTS) under /usr/local.
+
+    nodejs.org's own layout for a system install: bin/node, npm and npx land in
+    /usr/local/bin, npm under /usr/local/lib/node_modules. node is a real file
+    there, not a link, so process.execPath and npm's prefix agree with it.
+    """
+    if not version:
+        with urllib.request.urlopen(f"{NODE_DIST}/index.json") as r:
+            version = next(e["version"] for e in json.load(r) if e.get("lts"))
+    print(f"Downloading Linux Node.js {version}", file=sys.stderr)
+    name = f"node-{version}-linux-arm64"
+    archive = os.path.join(work_dir, f"{name}.tar.xz")
+    fetch_verified(
+        f"{NODE_DIST}/{version}/{name}.tar.xz",
+        archive,
+        sums_url=f"{NODE_DIST}/{version}/SHASUMS256.txt",
+        sums_name=f"{name}.tar.xz",
+    )
+    dest = resolve_in_root(rootfs, "/usr/local")
+    with tarfile.open(archive) as tf:
+        tf.extractall(dest, members=list(node_release_members(tf, name)))
+
+
 def install_aws_cli(rootfs, version, work_dir):
     """Download the Linux AWS CLI v2 matching version (or the latest)."""
     print(f"Downloading Linux AWS CLI {version or 'latest'}", file=sys.stderr)
@@ -1056,8 +1112,8 @@ def install_rootfs_tools(rootfs, work_dir):
     """Install the developer tools into an unsealed rootfs.
 
     git, Python, and a build toolchain come from the image's apt, run under
-    elfuse against the rootfs; uv, gh, kubectl, and the AWS CLI are Linux
-    release binaries, uv at UV_VERSION and the rest matching the host's
+    elfuse against the rootfs; uv, gh, kubectl, the AWS CLI, and Node.js are
+    Linux release binaries, uv at UV_VERSION and the rest matching the host's
     versions where the host has them.
     The rootfs's uv then installs UV_PYTHONS.
     """
@@ -1075,6 +1131,7 @@ def install_rootfs_tools(rootfs, work_dir):
     kube = host_version(r'"gitVersion": "(v\d+\.\d+\.\d+)"', "kubectl", "version", "--client", "-o", "json")
     install_linux_kubectl(bin_dir, kube, work_dir)
     install_aws_cli(rootfs, host_aws_version(), work_dir)
+    install_linux_node(rootfs, host_version(r"(v\d+\.\d+\.\d+)", "node", "--version"), work_dir)
 
 
 CRED_DIRS = {"--aws": ".aws", "--kube": ".kube"}
